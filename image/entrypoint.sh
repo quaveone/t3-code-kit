@@ -7,10 +7,18 @@ if [ "$(id -u)" = "0" ]; then
   mkdir -p /data
   # Also repairs files a root console session created (use `as-t3 <command>` to avoid that).
   find /data ! -user 1000 -exec chown -h 1000:1000 {} + 2>/dev/null || true
+  # T3 names the environment after PRETTY_HOSTNAME in /etc/machine-info, else the hostname (the pod name,
+  # which changes on every deploy). T3_ENVIRONMENT_LABEL sets a stable name; /etc resets with each container.
+  if [ -n "${T3_ENVIRONMENT_LABEL:-}" ]; then
+    printf 'PRETTY_HOSTNAME="%s"\n' "$(printf '%s' "$T3_ENVIRONMENT_LABEL" | tr -d '"\\\n\r')" >/etc/machine-info
+  fi
   exec setpriv --reuid=1000 --regid=1000 --init-groups "$0" "$@"
 fi
 
 mkdir -p "$HOME" "$T3CODE_HOME" "$HOME/repos"
+if [ -n "${T3_ENVIRONMENT_LABEL:-}" ] && ! grep -qs '^PRETTY_HOSTNAME=' /etc/machine-info; then
+  echo "t3-entrypoint: T3_ENVIRONMENT_LABEL needs the container to start as root; ignoring it" >&2
+fi
 
 # Subscription only: Claude Code prefers an API key over the subscription token when both exist,
 # and API usage is billed per token. Drop any API key so agents always use the subscription.
