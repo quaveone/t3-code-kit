@@ -99,6 +99,9 @@ marked **secret**, and saves and applies the changes (the dashboard asks to appl
 
 Optional, not secret: `GIT_AUTHOR_NAME` and `GIT_AUTHOR_EMAIL` for the agents' commits.
 
+Optional, not secret: `T3_ENVIRONMENT_LABEL` (for example `t3-acme`) is the name the T3 apps show for this
+environment. Without it they show the container name, which changes on every deploy.
+
 Optional, to give the agents the Quave ONE MCP: create an MCP key with only the scopes the agents need
 [`create-mcp-key`], add it as the secret `QUAVE_ONE_MCP_KEY`, and add (not secret):
 
