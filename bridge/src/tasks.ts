@@ -1,4 +1,5 @@
 import type { Config } from "./config.ts";
+import type { PendingQuestion } from "./store.ts";
 import type { T3Client } from "./t3-client.ts";
 
 type Project = { id: string; title: string; workspaceRoot?: string };
@@ -202,6 +203,74 @@ export class Tasks {
 			...(reason ? { reason } : {}),
 		});
 		return { status: stringField(raw, "status") ?? "unknown", runId: stringField(raw, "runId") };
+	}
+
+	/** The ids of a thread's pending user questions (`t3_pending_request list`). Permission approvals are not listed. */
+	async pendingRequests(taskId: string): Promise<string[]> {
+		const raw = (await this.t3.call("t3_pending_request", { action: "list", threadId: taskId })) as { requestIds?: unknown };
+		return Array.isArray(raw?.requestIds) ? raw.requestIds.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
+	}
+
+	/** One pending request's questions (`t3_pending_request read`), reduced to the fields the bridge shows. */
+	async readPendingRequest(taskId: string, requestId: string): Promise<PendingQuestion[]> {
+		const raw = (await this.t3.call("t3_pending_request", { action: "read", threadId: taskId, requestId })) as { questions?: unknown };
+		if (!Array.isArray(raw?.questions)) return [];
+		return raw.questions.flatMap((entry): PendingQuestion[] => {
+			if (!entry || typeof entry !== "object") return [];
+			const q = entry as Record<string, unknown>;
+			if (typeof q.id !== "string" || typeof q.question !== "string") return [];
+			const options = Array.isArray(q.options)
+				? q.options.flatMap((option): PendingQuestion["options"] => {
+						if (!option || typeof option !== "object") return [];
+						const o = option as Record<string, unknown>;
+						if (typeof o.label !== "string" || !o.label.trim()) return [];
+						return [
+							{
+								label: o.label,
+								...(typeof o.description === "string" ? { description: o.description } : {}),
+								...(typeof o.value === "string" ? { value: o.value } : {}),
+							},
+						];
+					})
+				: [];
+			return [
+				{
+					id: q.id,
+					question: q.question,
+					options,
+					...(typeof q.header === "string" ? { header: q.header } : {}),
+					...(q.multiSelect === true ? { multiSelect: true } : {}),
+					...(typeof q.allowCustomAnswer === "boolean" ? { allowCustomAnswer: q.allowCustomAnswer } : {}),
+				},
+			];
+		});
+	}
+
+	/**
+	 * Answers a pending request (`t3_pending_request respond`). `answers` is keyed by question id; T3's own UI sends
+	 * the chosen option's `value`, or its `label` when it has none, and an array for a multi-select question.
+	 */
+	async respondPendingRequest(taskId: string, requestId: string, answers: Record<string, string | string[]>): Promise<void> {
+		await this.t3.call("t3_pending_request", { action: "respond", threadId: taskId, requestId, answers });
+	}
+
+	/** The newest threads across all projects with their title, status and link, from one `t3_thread_list` call. */
+	async listThreads(limit = 100): Promise<ThreadSummary[]> {
+		const raw = (await this.t3.call("t3_thread_list", { allProjects: true, limit })) as { threads?: unknown };
+		if (!Array.isArray(raw?.threads)) return [];
+		return raw.threads.flatMap((entry): ThreadSummary[] => {
+			const threadId = stringField(entry, "threadId");
+			if (!threadId) return [];
+			return [
+				{
+					threadId,
+					title: stringField(entry, "title"),
+					status: stringField(entry, "status"),
+					link: stringField(entry, "link"),
+					latestRunId: stringField(entry, "latestRunId"),
+				},
+			];
+		});
 	}
 
 	/**

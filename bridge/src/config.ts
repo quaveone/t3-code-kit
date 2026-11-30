@@ -15,13 +15,34 @@ export type SlackConfig = {
 	contextMessages: number;
 	/** SLACK_CHANNEL_PROJECTS: the T3 project a channel uses when a message names none (`[project]`). */
 	channelProjects: Map<string, string>;
+	/**
+	 * SLACK_POST_CHANNELS: channels `POST /v1/slack/posts` may post in. Empty (the default) disables the route.
+	 * Optional so older test fixtures keep compiling; `loadConfig` always sets it.
+	 */
+	postChannels?: Set<string>;
+	/**
+	 * SLACK_WATCH_CHANNELS: alert channels where every top-level message from an allowed bot or user starts a T3
+	 * thread without a mention, with the channel's project when one is given (`C123=project`).
+	 */
+	watchChannels?: Map<string, string | undefined>;
+	/** SLACK_ALERT_PROMPT: what T3 is asked to do with an alert from a watch channel. */
+	alertPrompt?: string;
+	/** SLACK_ALERT_DEDUPE_HOURS: a repeat of an alert first handled this recently starts no new thread. 0 turns it off. */
+	alertDedupeHours?: number;
 };
+
+export const DEFAULT_ALERT_PROMPT = "Find the cause and open a fix PR, or say what you need.";
 
 export type Config = {
 	port: number;
 	publicUrl: string;
 	t3McpUrl: string;
 	bridgeToken: string;
+	/**
+	 * BRIDGE_AGENT_TOKEN: a second bearer token accepted only by `POST /v1/slack/posts` and `GET /v1/slack/alerts`,
+	 * so an agent inside T3 can report to Slack without the token that starts tasks or resets the sign-in.
+	 */
+	agentToken: string | undefined;
 	statePath: string;
 	defaultProject: string | undefined;
 	defaultBaseRef: string;
@@ -54,6 +75,17 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 		throw new Error("SLACK_CONTEXT_MESSAGES must be a whole number from 0 to 1000");
 	}
 	const channelProjects = parseChannelProjects(env.SLACK_CHANNEL_PROJECTS ?? "");
+	const postChannels = parsePostChannels(env.SLACK_POST_CHANNELS ?? "");
+	const watchChannels = parseWatchChannels(env.SLACK_WATCH_CHANNELS ?? "");
+	const alertPrompt = env.SLACK_ALERT_PROMPT?.trim() || DEFAULT_ALERT_PROMPT;
+	if (alertPrompt.length > 4000) throw new Error("SLACK_ALERT_PROMPT must be at most 4000 characters");
+	const alertDedupeHours = Number(env.SLACK_ALERT_DEDUPE_HOURS?.trim() || 24);
+	if (!Number.isFinite(alertDedupeHours) || alertDedupeHours < 0 || alertDedupeHours > 24 * 30) {
+		throw new Error("SLACK_ALERT_DEDUPE_HOURS must be a number of hours from 0 to 720");
+	}
+	const agentToken = env.BRIDGE_AGENT_TOKEN?.trim() || undefined;
+	if (agentToken !== undefined && agentToken.length < 32) throw new Error("BRIDGE_AGENT_TOKEN must be at least 32 characters");
+	if (agentToken !== undefined && agentToken === bridgeToken) throw new Error("BRIDGE_AGENT_TOKEN must differ from BRIDGE_TOKEN");
 
 	const slackKeys = ["SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "SLACK_ALLOWED_USERS"];
 	const slackSet = slackKeys.filter((key) => env[key]?.trim());
@@ -66,6 +98,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 		publicUrl: required(env, "PUBLIC_URL").replace(/\/$/, ""),
 		t3McpUrl: required(env, "T3_MCP_URL"),
 		bridgeToken,
+		agentToken,
 		statePath: env.STATE_PATH ?? "/data/bridge.sqlite",
 		defaultProject: env.DEFAULT_PROJECT?.trim() || undefined,
 		defaultBaseRef: env.DEFAULT_BASE_REF?.trim() || "main",
@@ -88,6 +121,10 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 						threadMode,
 						contextMessages,
 						channelProjects,
+						postChannels,
+						watchChannels,
+						alertPrompt,
+						alertDedupeHours,
 					}
 				: undefined,
 	};
@@ -101,6 +138,27 @@ function parseChannelProjects(value: string): Map<string, string> {
 		if (!match?.[1] || !match[2]) {
 			throw new Error(`SLACK_CHANNEL_PROJECTS entries must look like C0123456789=project, got "${entry}"`);
 		}
+		map.set(match[1], match[2]);
+	}
+	return map;
+}
+
+/** Parses `C123,G456` (commas or whitespace between ids). */
+function parsePostChannels(value: string): Set<string> {
+	const channels = new Set<string>();
+	for (const entry of value.split(/[\s,]+/).filter(Boolean)) {
+		if (!/^[CGD][A-Z0-9]+$/.test(entry)) throw new Error(`SLACK_POST_CHANNELS entries must be channel ids like C0123456789, got "${entry}"`);
+		channels.add(entry);
+	}
+	return channels;
+}
+
+/** Parses `C123,C456=web`: a channel id, optionally with the project its alerts go to. */
+function parseWatchChannels(value: string): Map<string, string | undefined> {
+	const map = new Map<string, string | undefined>();
+	for (const entry of value.split(/[\s,]+/).filter(Boolean)) {
+		const match = entry.match(/^([CG][A-Z0-9]+)(?:=(.+))?$/);
+		if (!match?.[1]) throw new Error(`SLACK_WATCH_CHANNELS entries must look like C0123456789 or C0123456789=project, got "${entry}"`);
 		map.set(match[1], match[2]);
 	}
 	return map;

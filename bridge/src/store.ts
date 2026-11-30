@@ -18,6 +18,62 @@ export type WaitRun = { seq: number; t3ThreadId: string; runId: string };
 /** A Slack message that was forwarded to a run and wears the 👀 reaction until that run's answer is posted. */
 export type WaitMessage = { channel: string; ts: string; runId: string };
 
+/** A linked Slack thread as the App Home lists it, newest first. */
+export type SlackThreadRow = SlackThreadLink & { channel: string; threadTs: string; createdAt: string };
+
+/**
+ * A T3 pending question posted in Slack. `posting` while the bridge claims and posts it, `open` while its buttons
+ * wait for a click, `answering` while the answer is being sent to T3, `answered` once T3 took it, `closed` when T3
+ * no longer had it pending, `text` when it was posted as text (multi-select or no options).
+ */
+export type QuestionState = "posting" | "open" | "answering" | "answered" | "closed" | "text";
+
+/** One question of a T3 user-input request, as `t3_pending_request read` returns it. */
+export type PendingQuestion = {
+	id: string;
+	header?: string;
+	question: string;
+	options: { label: string; description?: string; value?: string }[];
+	multiSelect?: boolean;
+	allowCustomAnswer?: boolean;
+};
+
+/** A person's pick for one question: the option index and who clicked. */
+export type QuestionSelection = { option: number; user: string };
+
+export type QuestionRow = {
+	id: number;
+	t3ThreadId: string;
+	requestId: string;
+	channel: string;
+	threadTs: string;
+	/** The Slack message holding the question; empty until it is posted. */
+	ts: string;
+	/** The run that asked, so the waiter can follow it again once the question is answered. */
+	runId: string;
+	questions: PendingQuestion[];
+	/** Picks by question index. */
+	selections: Record<string, QuestionSelection>;
+	state: QuestionState;
+	/** The T3 thread's link, shown under open questions. */
+	link?: string;
+};
+
+/** One alert fingerprint in the ledger. Times are epoch milliseconds. */
+export type AlertRow = {
+	fingerprint: string;
+	sample: string;
+	count: number;
+	firstSeen: number;
+	lastSeen: number;
+	/** The Slack message (and so thread) that started the T3 thread. */
+	channel: string;
+	threadTs: string;
+	permalink?: string;
+	/** The T3 thread handling it; missing while it is being started. */
+	taskId?: string;
+};
+
 /** Small key/value + Slack-thread store on one SQLite file (one bridge container). */
 export class Store {
 	private db: Database;
@@ -81,6 +137,41 @@ export class Store {
 		this.db.exec(
 			"CREATE TABLE IF NOT EXISTS t3_posted (t3_thread_id TEXT PRIMARY KEY, item_id TEXT NOT NULL)",
 		);
+		// Pending T3 questions posted in Slack. The (thread, request) key is how a question is never posted twice; the
+		// row id is what a button carries, since T3 ids contain `:` and buttons hold at most 2,000 characters.
+		this.db.exec(
+			`CREATE TABLE IF NOT EXISTS slack_questions (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				t3_thread_id TEXT NOT NULL,
+				request_id TEXT NOT NULL,
+				channel TEXT NOT NULL,
+				thread_ts TEXT NOT NULL,
+				ts TEXT NOT NULL DEFAULT '',
+				run_id TEXT NOT NULL DEFAULT '',
+				questions TEXT NOT NULL DEFAULT '[]',
+				selections TEXT NOT NULL DEFAULT '{}',
+				state TEXT NOT NULL DEFAULT 'posting',
+				link TEXT,
+				created_at TEXT NOT NULL DEFAULT (datetime('now')),
+				UNIQUE (t3_thread_id, request_id)
+			)`,
+		);
+		this.db.exec("DELETE FROM slack_questions WHERE created_at < datetime('now', '-90 days')");
+		// Alerts started by bots and webhooks, by fingerprint, so a repeat does not start another T3 thread.
+		this.db.exec(
+			`CREATE TABLE IF NOT EXISTS slack_alerts (
+				fingerprint TEXT PRIMARY KEY,
+				sample TEXT NOT NULL,
+				count INTEGER NOT NULL DEFAULT 1,
+				first_seen INTEGER NOT NULL,
+				last_seen INTEGER NOT NULL,
+				channel TEXT NOT NULL,
+				thread_ts TEXT NOT NULL,
+				permalink TEXT,
+				t3_thread_id TEXT
+			)`,
+		);
+		this.db.query("DELETE FROM slack_alerts WHERE last_seen < ?").run(Date.now() - 90 * 24 * 60 * 60 * 1000);
 	}
 
 	/** `ALTER TABLE ... ADD COLUMN` once, so an existing database file keeps its rows. */
@@ -146,6 +237,23 @@ export class Store {
 			this.db.query("UPDATE slack_threads SET mode = ? WHERE channel = ? AND thread_ts = ?").run(mode, channel, threadTs);
 		}
 		return previous;
+	}
+
+	/** The newest linked Slack threads, for the App Home. */
+	recentSlackThreads(limit: number): SlackThreadRow[] {
+		const rows = this.db
+			.query(
+				"SELECT channel, thread_ts, t3_thread_id, mode, last_ts, created_at FROM slack_threads ORDER BY created_at DESC, rowid DESC LIMIT ?",
+			)
+			.all(limit) as { channel: string; thread_ts: string; t3_thread_id: string; mode: string; last_ts: string | null; created_at: string }[];
+		return rows.map((row) => ({
+			channel: row.channel,
+			threadTs: row.thread_ts,
+			t3ThreadId: row.t3_thread_id,
+			mode: row.mode === "mentions" ? "mentions" : "all",
+			...(row.last_ts ? { lastTs: row.last_ts } : {}),
+			createdAt: row.created_at,
+		}));
 	}
 
 	/** Remembers a message the bridge posted. A top-level post is its own thread (`threadTs` = `ts`). */
@@ -247,9 +355,142 @@ export class Store {
 			.run(t3ThreadId, itemId);
 	}
 
+	/**
+	 * Claims a T3 question for posting. Returns the new row id, or undefined when this request was already claimed
+	 * (posted, or being posted), so no question is posted twice.
+	 */
+	claimQuestion(input: { t3ThreadId: string; requestId: string; channel: string; threadTs: string; runId: string }): number | undefined {
+		const result = this.db
+			.query("INSERT OR IGNORE INTO slack_questions (t3_thread_id, request_id, channel, thread_ts, run_id) VALUES (?, ?, ?, ?, ?)")
+			.run(input.t3ThreadId, input.requestId, input.channel, input.threadTs, input.runId);
+		return result.changes === 1 ? Number(result.lastInsertRowid) : undefined;
+	}
+
+	/** Records the posted message and the questions it shows. */
+	setQuestionPosted(id: number, ts: string, questions: PendingQuestion[], state: QuestionState, link?: string): void {
+		this.db
+			.query("UPDATE slack_questions SET ts = ?, questions = ?, state = ?, link = ? WHERE id = ?")
+			.run(ts, JSON.stringify(questions), state, link ?? null, id);
+	}
+
+	/** Forgets a claim whose question could not be read or posted, so a later wait can try again. */
+	dropQuestion(id: number): void {
+		this.db.query("DELETE FROM slack_questions WHERE id = ?").run(id);
+	}
+
+	question(id: number): QuestionRow | undefined {
+		const row = this.db.query("SELECT * FROM slack_questions WHERE id = ?").get(id) as
+			| {
+					id: number;
+					t3_thread_id: string;
+					request_id: string;
+					channel: string;
+					thread_ts: string;
+					ts: string;
+					run_id: string;
+					questions: string;
+					selections: string;
+					state: QuestionState;
+					link: string | null;
+			  }
+			| null;
+		if (!row) return undefined;
+		return {
+			id: row.id,
+			t3ThreadId: row.t3_thread_id,
+			requestId: row.request_id,
+			channel: row.channel,
+			threadTs: row.thread_ts,
+			ts: row.ts,
+			runId: row.run_id,
+			questions: JSON.parse(row.questions) as PendingQuestion[],
+			selections: JSON.parse(row.selections) as Record<string, QuestionSelection>,
+			state: row.state,
+			...(row.link ? { link: row.link } : {}),
+		};
+	}
+
+	setQuestionSelections(id: number, selections: Record<string, QuestionSelection>): void {
+		this.db.query("UPDATE slack_questions SET selections = ? WHERE id = ?").run(JSON.stringify(selections), id);
+	}
+
+	/** Moves a question to `to` only from `from`. Returns false when another click got there first. */
+	moveQuestion(id: number, from: QuestionState, to: QuestionState): boolean {
+		return this.db.query("UPDATE slack_questions SET state = ? WHERE id = ? AND state = ?").run(to, id, from).changes === 1;
+	}
+
+	/** The ledger row for an alert fingerprint. */
+	alert(fingerprint: string): AlertRow | undefined {
+		const row = this.db.query("SELECT * FROM slack_alerts WHERE fingerprint = ?").get(fingerprint) as AlertDbRow | null;
+		return row ? alertRow(row) : undefined;
+	}
+
+	/**
+	 * Starts a fingerprint's ledger entry for a new T3 thread, replacing an entry older than the dedupe window. The
+	 * thread and permalink are added by `setAlertThread` once the T3 thread exists.
+	 */
+	claimAlert(input: { fingerprint: string; sample: string; channel: string; threadTs: string; now: number }): void {
+		this.db
+			.query(
+				`INSERT OR REPLACE INTO slack_alerts (fingerprint, sample, count, first_seen, last_seen, channel, thread_ts)
+				VALUES (?, ?, 1, ?, ?, ?, ?)`,
+			)
+			.run(input.fingerprint, input.sample, input.now, input.now, input.channel, input.threadTs);
+	}
+
+	setAlertThread(fingerprint: string, taskId: string, permalink: string | undefined): void {
+		this.db.query("UPDATE slack_alerts SET t3_thread_id = ?, permalink = ? WHERE fingerprint = ?").run(taskId, permalink ?? null, fingerprint);
+	}
+
+	/** Counts a repeat of an alert. Returns the new count. */
+	countAlertRepeat(fingerprint: string, now: number): number {
+		const row = this.db
+			.query("UPDATE slack_alerts SET count = count + 1, last_seen = ? WHERE fingerprint = ? RETURNING count")
+			.get(now, fingerprint) as { count: number } | null;
+		return row?.count ?? 0;
+	}
+
+	dropAlert(fingerprint: string): void {
+		this.db.query("DELETE FROM slack_alerts WHERE fingerprint = ?").run(fingerprint);
+	}
+
+	/** Alerts last seen at or after `since` (epoch ms), newest first, at most 500. */
+	alerts(since: number): AlertRow[] {
+		const rows = this.db
+			.query("SELECT * FROM slack_alerts WHERE last_seen >= ? ORDER BY last_seen DESC LIMIT 500")
+			.all(since) as AlertDbRow[];
+		return rows.map(alertRow);
+	}
+
 	/** Returns true the first time an event id is seen (Slack retries deliveries). */
 	firstSeen(eventId: string): boolean {
 		const result = this.db.query("INSERT OR IGNORE INTO slack_events (event_id) VALUES (?)").run(eventId);
 		return result.changes === 1;
 	}
+}
+
+type AlertDbRow = {
+	fingerprint: string;
+	sample: string;
+	count: number;
+	first_seen: number;
+	last_seen: number;
+	channel: string;
+	thread_ts: string;
+	permalink: string | null;
+	t3_thread_id: string | null;
+};
+
+function alertRow(row: AlertDbRow): AlertRow {
+	return {
+		fingerprint: row.fingerprint,
+		sample: row.sample,
+		count: row.count,
+		firstSeen: row.first_seen,
+		lastSeen: row.last_seen,
+		channel: row.channel,
+		threadTs: row.thread_ts,
+		...(row.permalink ? { permalink: row.permalink } : {}),
+		...(row.t3_thread_id ? { taskId: row.t3_thread_id } : {}),
+	};
 }

@@ -39,8 +39,11 @@ export class SlackApi {
 		private botToken: string,
 	) {}
 
-	/** `auth.test`: the bot's own user id, so its own posts are never treated as requests. */
-	authTest(): Promise<SlackResult & { user_id?: string; bot_id?: string }> {
+	/**
+	 * `auth.test`: the bot's own user and bot ids, so its own posts are never treated as requests, and the workspace
+	 * URL, from which message links are built.
+	 */
+	authTest(): Promise<SlackResult & { user_id?: string; bot_id?: string; url?: string }> {
 		return this.call("auth.test", {});
 	}
 
@@ -58,6 +61,31 @@ export class SlackApi {
 			...(input.threadTs ? { thread_ts: input.threadTs } : {}),
 			...(input.blocks ? { blocks: input.blocks } : {}),
 		});
+	}
+
+	/** `chat.update`: replaces a message the bot posted (its text and blocks). */
+	updateMessage(input: { channel: string; ts: string; text: string; blocks?: unknown[] }): Promise<SlackResult> {
+		return this.call("chat.update", {
+			channel: input.channel,
+			ts: input.ts,
+			text: input.text,
+			...(input.blocks ? { blocks: input.blocks } : {}),
+		});
+	}
+
+	/** `chat.postEphemeral`: a message only `user` sees. Needs `chat:write`. */
+	postEphemeral(input: { channel: string; user: string; text: string; threadTs?: string }): Promise<SlackResult> {
+		return this.call("chat.postEphemeral", {
+			channel: input.channel,
+			user: input.user,
+			text: input.text,
+			...(input.threadTs ? { thread_ts: input.threadTs } : {}),
+		});
+	}
+
+	/** `views.publish`: sets a user's App Home tab. Needs the Home tab enabled in the app, no extra scope. */
+	viewsPublish(userId: string, view: unknown): Promise<SlackResult> {
+		return this.call("views.publish", { user_id: userId, view });
 	}
 
 	/** `reactions.add`. Needs `reactions:write`. `already_reacted` counts as success. */

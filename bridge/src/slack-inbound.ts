@@ -64,8 +64,10 @@ export type InboundRequest = {
 	threadTs: string;
 	/** The triggering message as Slack sent it. */
 	message: SlackMessage;
-	/** The requester's words, mention and `[project]` removed. */
+	/** The requester's words, mention and `[project]` removed. For a watch-channel alert, SLACK_ALERT_PROMPT. */
 	request: string;
+	/** A watch-channel alert's text, sent as a labelled data block before the request. */
+	alert?: string;
 	/**
 	 * Earlier messages to add: `thread` (the whole thread before this message, for a new T3 thread) or `catch-up`
 	 * (replies after `afterTs`, skipped while the link was in `mentions` mode).
@@ -105,6 +107,7 @@ export class SlackInbound {
 		});
 		const parts: PromptParts = {
 			header: headerLine({ author: authorOf(input.message, names), channel: input.channel, ts: input.ts, permalink }),
+			...(input.alert ? { alert: input.alert } : {}),
 			request: input.request,
 			...(context && input.context ? { context: { kind: input.context.kind, text: context.text } } : {}),
 			attachments: attachmentsText(input.message.attachments),

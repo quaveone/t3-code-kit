@@ -130,6 +130,45 @@ describe("Tasks", () => {
 		await expect(tasks.resolveProject(undefined)).rejects.toThrow("Known: web, api");
 	});
 
+	test("pending requests: list ids, read questions defensively, respond with answers by question id", async () => {
+		const { tasks, calls } = tasksWith((_name, args) => {
+			if (args.action === "list") return { requestIds: ["req-1", 7, ""] };
+			if (args.action === "read") {
+				return {
+					requestId: "req-1",
+					questions: [
+						{ id: "q1", header: "Env", question: "Where?", options: [{ label: "Staging", description: "Safe" }, { label: "Prod", description: "Prod", value: "prod" }, { label: "" }], multiSelect: false },
+						{ id: "q2", question: "Which areas?", options: [{ label: "API", description: "API" }], multiSelect: true, allowCustomAnswer: true },
+						{ header: "no id" },
+					],
+				};
+			}
+			return { sequence: 12 };
+		});
+		expect(await tasks.pendingRequests("thr:1")).toEqual(["req-1"]);
+		expect(await tasks.readPendingRequest("thr:1", "req-1")).toEqual([
+			{ id: "q1", header: "Env", question: "Where?", options: [{ label: "Staging", description: "Safe" }, { label: "Prod", description: "Prod", value: "prod" }] },
+			{ id: "q2", question: "Which areas?", options: [{ label: "API", description: "API" }], multiSelect: true, allowCustomAnswer: true },
+		]);
+		await tasks.respondPendingRequest("thr:1", "req-1", { q1: "prod" });
+		expect(calls.map((c) => c.args)).toEqual([
+			{ action: "list", threadId: "thr:1" },
+			{ action: "read", threadId: "thr:1", requestId: "req-1" },
+			{ action: "respond", threadId: "thr:1", requestId: "req-1", answers: { q1: "prod" } },
+		]);
+		expect(calls.every((c) => c.name === "t3_pending_request")).toBe(true);
+	});
+
+	test("listThreads makes one t3_thread_list call across projects", async () => {
+		const { tasks, calls } = tasksWith(() => ({
+			threads: [{ threadId: "a", title: "A", status: "running", link: "https://t3/a", latestRunId: "r1" }, { title: "no id" }],
+			nextCursor: null,
+			total: 2,
+		}));
+		expect(await tasks.listThreads()).toEqual([{ threadId: "a", title: "A", status: "running", link: "https://t3/a", latestRunId: "r1" }]);
+		expect(calls).toEqual([{ name: "t3_thread_list", args: { allProjects: true, limit: 100 } }]);
+	});
+
 	test("interrupt stops the thread like its Stop button", async () => {
 		const { tasks, calls } = tasksWith(() => ({ threadId: "t", runId: "r1", status: "interrupt_requested" }));
 		expect(await tasks.interrupt("t")).toEqual({ status: "interrupt_requested", runId: "r1" });

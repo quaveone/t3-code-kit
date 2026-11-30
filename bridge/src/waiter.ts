@@ -8,6 +8,11 @@ export interface WaiterOutput {
 	post(channel: string, threadTs: string, text: string): Promise<string | undefined>;
 	/** Replaces the 👀 on a forwarded message with ✅ (`ok`) or ❌. */
 	finish(message: WaitMessage, ok: boolean): Promise<void>;
+	/**
+	 * Posts the T3 thread's pending questions after a run ended `waiting` for the person. Answering one follows the
+	 * run again through `watch`, so the next answer is posted too.
+	 */
+	questions?(input: { taskId: string; channel: string; threadTs: string; runId: string; link?: string }): Promise<unknown>;
 }
 
 export type WaiterOptions = {
@@ -143,11 +148,19 @@ export class Waiter {
 			for (const part of answerMessages(taskId, result)) await this.output.post(target.channel, target.threadTs, part);
 			if (result.itemId) this.store.setLastPostedItem(taskId, result.itemId);
 		}
-		const ok = OK_STATUSES.has(result.status);
-		for (const message of this.store.takeWaitMessages(taskId, runId)) await this.output.finish(message, ok);
+		const messages = this.store.takeWaitMessages(taskId, runId);
+		// Done before the questions are posted: answering one re-adds this run through `watch`, which must not be
+		// undone here.
 		this.store.doneWaitRun(seq);
 		// WAIT_TIMEOUT_MS counts per run: the next run gets a fresh deadline.
 		this.store.setWaitDeadline(taskId, Date.now() + this.options.waitTimeoutMs);
+		if (target && result.status === "waiting" && this.output.questions) {
+			await this.output
+				.questions({ taskId, channel: target.channel, threadTs: target.threadTs, runId: result.runId ?? runId, link: result.link })
+				.catch((error) => console.error(`posting the pending questions of T3 thread ${taskId} failed`, error));
+		}
+		const ok = OK_STATUSES.has(result.status);
+		for (const message of messages) await this.output.finish(message, ok);
 	}
 
 	private async timedOut(taskId: string, channel: string, threadTs: string): Promise<void> {
