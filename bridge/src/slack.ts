@@ -1,9 +1,15 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { type Command, HELP_TEXT, parseCommand, parseMention } from "./commands.ts";
 import type { SlackConfig } from "./config.ts";
-import type { Store } from "./store.ts";
+import { isPermissionError, SlackApi } from "./slack-api.ts";
+import type { Store, ThreadMode, WaitMessage } from "./store.ts";
 import { type Tasks, UserError } from "./tasks.ts";
+import { Waiter, type WaiterOptions } from "./waiter.ts";
 
-const MAX_SLACK_TEXT = 3500;
+export { parseMention };
+
+/** Slack reaction names the bridge uses. */
+export const REACTIONS = { working: "eyes", done: "white_check_mark", failed: "x", mute: "mute" } as const;
 
 /** Verifies Slack's v0 request signature and rejects requests older than 5 minutes. */
 export function verifySlackSignature(
@@ -22,17 +28,6 @@ export function verifySlackSignature(
 	return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/**
- * Parses a mention: "<@BOT> [project] message". A leading `[name]` picks the project;
- * otherwise DEFAULT_PROJECT is used.
- */
-export function parseMention(text: string): { project?: string; message: string } {
-	const withoutMentions = text.replace(/<@[A-Z0-9]+>/g, "").trim();
-	const match = withoutMentions.match(/^\[([^\]]+)\]\s*([\s\S]*)$/);
-	if (match) return { project: match[1]?.trim(), message: (match[2] ?? "").trim() };
-	return { message: withoutMentions };
-}
-
 type SlackEvent = {
 	type: string;
 	user?: string;
@@ -42,16 +37,43 @@ type SlackEvent = {
 	channel?: string;
 	ts?: string;
 	thread_ts?: string;
+	/** reaction_added / reaction_removed */
+	reaction?: string;
+	item?: { type?: string; channel?: string; ts?: string };
 };
 
+/** Subtypes that are still a person's ordinary message. A reply also sent to the channel is one. */
+const PLAIN_SUBTYPES = new Set(["thread_broadcast"]);
+
 export class SlackBridge {
+	readonly api: SlackApi;
+	readonly waiter: Waiter;
 	private botUserId: Promise<string | undefined> | undefined;
+	/** Set after reactions.add fails for a missing scope, so status falls back to text without retrying each time. */
+	private reactionsUnavailable = false;
 
 	constructor(
 		private config: SlackConfig,
 		private store: Store,
 		private tasks: Tasks,
-	) {}
+		options: Partial<WaiterOptions> = {},
+	) {
+		this.api = new SlackApi(config.apiUrl, config.botToken);
+		this.waiter = new Waiter(
+			store,
+			tasks,
+			{
+				post: (channel, threadTs, text) => this.post(channel, threadTs, text),
+				finish: (message, ok) => this.finish(message, ok),
+			},
+			{ waitTimeoutMs: 2 * 60 * 60 * 1000, ...options },
+		);
+	}
+
+	/** Resumes the answer waits a previous bridge process left in SQLite. Call once at boot. */
+	resumeWaits(): number {
+		return this.waiter.resume();
+	}
 
 	async handle(request: Request): Promise<Response> {
 		const body = await request.text();
@@ -78,13 +100,7 @@ export class SlackBridge {
 
 	/** The bridge's own bot user id, from auth.test, so its own posts are never treated as requests. */
 	private ownUserId(): Promise<string | undefined> {
-		this.botUserId ??= fetch(`${this.config.apiUrl}/auth.test`, {
-			method: "POST",
-			headers: { Authorization: `Bearer ${this.config.botToken}` },
-		})
-			.then((response) => response.json() as Promise<{ ok: boolean; user_id?: string }>)
-			.then((result) => (result.ok ? result.user_id : undefined))
-			.catch(() => undefined);
+		this.botUserId ??= this.api.authTest().then((result) => (result.ok ? result.user_id : undefined));
 		return this.botUserId;
 	}
 
@@ -102,17 +118,22 @@ export class SlackBridge {
 	}
 
 	private async onEvent(event: SlackEvent): Promise<void> {
+		if (event.type === "reaction_added" || event.type === "reaction_removed") {
+			await this.onReaction(event);
+			return;
+		}
 		if (await this.isAllowedBotMention(event)) {
-			await this.run({ ...event, thread_ts: event.thread_ts ?? event.ts });
+			// Bots and webhooks cannot run bridge commands; their text is always a prompt.
+			await this.run({ ...event, thread_ts: event.thread_ts ?? event.ts }, false);
 			return;
 		}
 		// Messages a person sends through another app carry a bot_id too, so only the bridge's own
 		// user and edits, joins and other subtypes are skipped. SLACK_ALLOWED_USERS still gates requests.
-		if (event.subtype || !event.user || !event.channel || !event.ts) return;
+		if ((event.subtype && !PLAIN_SUBTYPES.has(event.subtype)) || !event.user || !event.channel || !event.ts) return;
 		const ownUserId = await this.ownUserId();
 		if (event.user === ownUserId) return;
 		const threadTs = event.thread_ts ?? event.ts;
-		const linked = this.store.t3ThreadFor(event.channel, threadTs);
+		const link = this.store.slackThread(event.channel, threadTs);
 		const isMention = event.type === "app_mention";
 		// Plain messages count only as replies inside threads the bridge owns. A mention also arrives as a
 		// `message` event; that copy is skipped so the app_mention handler is the only one that acts on it.
@@ -120,19 +141,48 @@ export class SlackBridge {
 		// Only a mention of this bot marks the message-event copy; other mentions (for example the "Sent
 		// using <@app>" footer some clients add) are ordinary text.
 		const mentionsBot = ownUserId ? (event.text ?? "").includes(`<@${ownUserId}>`) : /<@[A-Z0-9]+>/.test(event.text ?? "");
-		if (!isMention && (!linked || !isThreadReply || mentionsBot)) return;
+		// In `mentions` mode a plain reply is talk between people; only a mention reaches T3.
+		if (!isMention && (!link || link.mode !== "all" || !isThreadReply || mentionsBot)) return;
 		if (!this.config.allowedUsers.has(event.user)) {
 			if (isMention) await this.post(event.channel, threadTs, "You are not allowed to use this bridge.");
 			return;
 		}
-		await this.run(event);
+		await this.run(event, isMention);
+	}
+
+	/**
+	 * A 🔇 reaction by an allowed user on one of the bridge's posts mutes the linked thread (`mentions`); removing it
+	 * unmutes (`all`). Reaction events name only the reacted message, so the bridge's recorded posts give the thread.
+	 */
+	private async onReaction(event: SlackEvent): Promise<void> {
+		const channel = event.item?.channel;
+		const ts = event.item?.ts;
+		if (event.reaction !== REACTIONS.mute || !event.user || !channel || !ts) return;
+		if (!this.config.allowedUsers.has(event.user)) return;
+		const threadTs = this.store.threadOfBotPost(channel, ts);
+		if (!threadTs || !this.store.slackThread(channel, threadTs)) return;
+		const mode: ThreadMode = event.type === "reaction_added" ? "mentions" : "all";
+		const previous = this.store.setThreadMode(channel, threadTs, mode);
+		if (previous === mode) return;
+		await this.post(
+			channel,
+			threadTs,
+			mode === "mentions"
+				? "Muted by 🔇. I will forward only replies that mention me."
+				: "Unmuted. I will forward every reply in this thread to T3.",
+		);
 	}
 
 	/** Starts or continues the T3 thread for an event that already passed the access checks. */
-	private async run(event: SlackEvent): Promise<void> {
+	private async run(event: SlackEvent, allowCommands: boolean): Promise<void> {
 		const channel = event.channel as string;
 		const ts = event.ts as string;
 		const threadTs = event.thread_ts ?? ts;
+		const command = allowCommands ? parseCommand(event.text ?? "") : undefined;
+		if (command) {
+			await this.command(command, channel, threadTs);
+			return;
+		}
 		const linked = this.store.t3ThreadFor(channel, threadTs);
 		const { project, message } = parseMention(event.text ?? "");
 		if (!message) {
@@ -140,44 +190,171 @@ export class SlackBridge {
 			return;
 		}
 		try {
-			let taskId = linked;
-			if (taskId) {
-				await this.tasks.send(taskId, message);
-				await this.post(channel, threadTs, "Sent to the same T3 thread. Working on it…");
+			if (linked) {
+				const sent = await this.tasks.send(linked, message);
+				await this.acknowledge(channel, threadTs, ts);
+				this.waiter.watch({ taskId: linked, channel, threadTs, runId: sent.runId, message: { channel, ts } });
 			} else {
 				const started = await this.tasks.start({
 					project,
 					message,
 					clientRequestId: `slack-${channel}-${ts}`,
 				});
-				taskId = started.taskId;
-				this.store.linkSlackThread(channel, threadTs, taskId);
-				await this.post(channel, threadTs, `Started T3 thread \`${taskId}\`. I will post the answer here.`);
+				this.linkThread(channel, threadTs, started.taskId, this.config.threadMode);
+				const link = started.link ?? (await this.tasks.thread(started.taskId).catch(() => undefined))?.link;
+				await this.post(channel, threadTs, `Started ${threadLabel(started.taskId, started.title, link)}. I will post the answer here.`);
+				await this.react(channel, ts, REACTIONS.working);
+				this.waiter.watch({ taskId: started.taskId, channel, threadTs, runId: started.runId, message: { channel, ts } });
 			}
-			const result = await this.tasks.waitForResult(taskId);
-			const header = `*${result.status}*${result.link ? ` · ${result.link}` : ""}\n`;
-			await this.post(channel, threadTs, header + truncate(result.reply));
 		} catch (error) {
 			const text = error instanceof UserError ? error.message : "The bridge could not reach T3. Check its logs.";
 			if (!(error instanceof UserError)) console.error("task failed", error);
 			await this.post(channel, threadTs, text);
+			await this.react(channel, ts, REACTIONS.failed);
 		}
 	}
 
-	private async post(channel: string, threadTs: string, text: string): Promise<void> {
-		const response = await fetch(`${this.config.apiUrl}/chat.postMessage`, {
-			method: "POST",
-			headers: {
-				Authorization: `Bearer ${this.config.botToken}`,
-				"Content-Type": "application/json; charset=utf-8",
-			},
-			body: JSON.stringify({ channel, thread_ts: threadTs, text, unfurl_links: false }),
-		});
-		const result = (await response.json()) as { ok: boolean; error?: string };
-		if (!result.ok) console.error("slack post failed", result.error);
+	/** Runs a bridge command. Nothing here reaches T3 as a prompt. */
+	private async command(command: Command, channel: string, threadTs: string): Promise<void> {
+		if (command.kind === "help") {
+			await this.post(channel, threadTs, HELP_TEXT);
+			return;
+		}
+		if (command.kind === "watch" && command.threadId) {
+			const thread = await this.tasks.thread(command.threadId).catch(() => undefined);
+			if (!thread) {
+				await this.post(channel, threadTs, `I could not find T3 thread \`${command.threadId}\`.`);
+				return;
+			}
+			this.linkThread(channel, threadTs, command.threadId, "all");
+			await this.post(
+				channel,
+				threadTs,
+				`Linked this Slack thread to ${threadLabel(command.threadId, thread.title, thread.link)}. I will forward every reply here to it.`,
+			);
+			return;
+		}
+		const link = this.store.slackThread(channel, threadTs);
+		if (!link) {
+			await this.post(
+				channel,
+				threadTs,
+				"This Slack thread is not linked to a T3 thread. Mention me with a task to start one, or with `watch <T3 thread link>` to link one.",
+			);
+			return;
+		}
+		try {
+			switch (command.kind) {
+				case "watch":
+					this.store.setThreadMode(channel, threadTs, "all");
+					await this.post(channel, threadTs, "Watching. I will forward every reply in this thread to T3.");
+					return;
+				case "unwatch":
+					this.store.setThreadMode(channel, threadTs, "mentions");
+					await this.post(
+						channel,
+						threadTs,
+						"Unwatched. I will forward only replies that mention me. Mention me with `watch` to forward every reply again.",
+					);
+					return;
+				case "stop": {
+					const result = await this.tasks.interrupt(link.t3ThreadId, "Stopped from Slack");
+					await this.post(channel, threadTs, stopText(result.status));
+					return;
+				}
+				case "status": {
+					const thread = await this.tasks.thread(link.t3ThreadId);
+					await this.post(
+						channel,
+						threadTs,
+						[
+							`T3 thread: ${threadLabel(link.t3ThreadId, thread.title, thread.link)}`,
+							`Status: ${thread.status ?? "unknown"}`,
+							`Watch mode: ${modeText(link.mode)}`,
+						].join("\n"),
+					);
+					return;
+				}
+			}
+		} catch (error) {
+			const text = error instanceof UserError ? error.message : "The bridge could not reach T3. Check its logs.";
+			if (!(error instanceof UserError)) console.error("slack command failed", error);
+			await this.post(channel, threadTs, text);
+		}
+	}
+
+	/**
+	 * Links a Slack thread to a T3 thread, replacing any earlier link. Later slices (outbound posts, DMs, alerts)
+	 * link through here too.
+	 */
+	linkThread(channel: string, threadTs: string, t3ThreadId: string, mode: ThreadMode = this.config.threadMode): void {
+		this.store.linkSlackThread(channel, threadTs, t3ThreadId, mode);
+	}
+
+	/**
+	 * Posts a message as the bot and records it, so a 🔇 reaction on it can find its thread. Without `threadTs` the
+	 * post is top level and is its own thread. Returns the new message's ts, or undefined when Slack refused it.
+	 */
+	async post(channel: string, threadTs: string | undefined, text: string): Promise<string | undefined> {
+		const result = await this.api.postMessage({ channel, threadTs, text });
+		if (!result.ok || !result.ts) return undefined;
+		this.store.recordBotPost(channel, result.ts, threadTs ?? result.ts);
+		return result.ts;
+	}
+
+	/** Adds a reaction. Returns false when Slack refused it (for example without `reactions:write`). */
+	async react(channel: string, ts: string, name: string): Promise<boolean> {
+		if (this.reactionsUnavailable) return false;
+		const result = await this.api.addReaction(channel, ts, name);
+		if (!result.ok && isPermissionError(result.error) && result.error !== "not_in_channel") this.reactionsUnavailable = true;
+		return result.ok;
+	}
+
+	/** Removes one of the bridge's reactions. Failures are logged once by the client and otherwise ignored. */
+	async unreact(channel: string, ts: string, name: string): Promise<void> {
+		if (this.reactionsUnavailable) return;
+		await this.api.removeReaction(channel, ts, name);
+	}
+
+	/** Marks a forwarded message 👀. Without the reactions scope it falls back to the old text reply. */
+	private async acknowledge(channel: string, threadTs: string, ts: string): Promise<void> {
+		if (await this.react(channel, ts, REACTIONS.working)) return;
+		await this.post(channel, threadTs, "Sent to the same T3 thread. Working on it…");
+	}
+
+	/** Replaces a forwarded message's 👀 with ✅ or ❌ once its run's answer is posted. */
+	private async finish(message: WaitMessage, ok: boolean): Promise<void> {
+		if (this.reactionsUnavailable) return;
+		await this.unreact(message.channel, message.ts, REACTIONS.working);
+		await this.react(message.channel, message.ts, ok ? REACTIONS.done : REACTIONS.failed);
 	}
 }
 
-function truncate(text: string): string {
-	return text.length <= MAX_SLACK_TEXT ? text : `${text.slice(0, MAX_SLACK_TEXT)}\n… (cut; full answer in T3)`;
+/** `<link|title>` when T3 gave a link, else the title and id as code. */
+function threadLabel(threadId: string, title: string | undefined, link: string | undefined): string {
+	const label = (title?.trim() || "T3 thread").replace(/[|<>]/g, " ").replace(/&/g, "&amp;");
+	if (link) return `<${link}|${label}>`;
+	return title ? `${label} (\`${threadId}\`)` : `T3 thread \`${threadId}\``;
+}
+
+function modeText(mode: ThreadMode): string {
+	return mode === "all" ? "all (every reply goes to T3)" : "mentions (only replies that mention me go to T3)";
+}
+
+function stopText(status: string): string {
+	switch (status) {
+		case "interrupt_requested":
+			return "Stopping the T3 run. Its queued messages are held.";
+		case "no_active_run":
+			return "Nothing is running in the T3 thread.";
+		case "interrupted":
+			return "Stopped the T3 run.";
+		case "completed":
+		case "failed":
+		case "cancelled":
+		case "rolled_back":
+			return `The T3 run had already ended (${status}).`;
+		default:
+			return `T3 answered: ${status}.`;
+	}
 }

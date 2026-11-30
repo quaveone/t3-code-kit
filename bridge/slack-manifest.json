@@ -8,13 +8,21 @@
   },
   "oauth_config": {
     "scopes": {
-      "bot": ["app_mentions:read", "chat:write", "channels:history", "groups:history", "channels:join"]
+      "bot": [
+        "app_mentions:read",
+        "chat:write",
+        "channels:history",
+        "groups:history",
+        "channels:join",
+        "reactions:read",
+        "reactions:write"
+      ]
     }
   },
   "settings": {
     "event_subscriptions": {
       "request_url": "https://BRIDGE_HOST/slack/events",
-      "bot_events": ["app_mention", "message.channels", "message.groups"]
+      "bot_events": ["app_mention", "message.channels", "message.groups", "reaction_added", "reaction_removed"]
     },
     "org_deploy_enabled": false,
     "socket_mode_enabled": false,

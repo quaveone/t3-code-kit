@@ -6,6 +6,8 @@ export type SlackConfig = {
 	allowedUsers: Set<string>;
 	/** Bot ids (B...) of Slack apps and incoming webhooks whose mentions of this bot are served. */
 	allowedBots: Set<string>;
+	/** SLACK_THREAD_MODE: how a newly linked Slack thread forwards replies (`all` or `mentions`). */
+	threadMode: "all" | "mentions";
 };
 
 export type Config = {
@@ -37,6 +39,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 	const runtimeMode = (env.T3_RUNTIME_MODE ?? "full-access") as Config["runtimeMode"];
 	if (!RUNTIME_MODES.includes(runtimeMode)) throw new Error(`T3_RUNTIME_MODE must be one of ${RUNTIME_MODES.join(", ")}`);
 
+	const threadMode = (env.SLACK_THREAD_MODE?.trim() || "all") as SlackConfig["threadMode"];
+	if (threadMode !== "all" && threadMode !== "mentions") throw new Error("SLACK_THREAD_MODE must be all or mentions");
+
 	const slackKeys = ["SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "SLACK_ALLOWED_USERS"];
 	const slackSet = slackKeys.filter((key) => env[key]?.trim());
 	if (slackSet.length > 0 && slackSet.length < slackKeys.length) {
@@ -67,6 +72,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 						signingSecret: required(env, "SLACK_SIGNING_SECRET"),
 						allowedUsers: new Set(required(env, "SLACK_ALLOWED_USERS").split(/[\s,]+/).filter(Boolean)),
 						allowedBots: new Set((env.SLACK_ALLOWED_BOTS ?? "").split(/[\s,]+/).filter(Boolean)),
+						threadMode,
 					}
 				: undefined,
 	};

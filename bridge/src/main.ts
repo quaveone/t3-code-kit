@@ -11,7 +11,7 @@ const store = new Store(config.statePath);
 const auth = new T3AuthProvider(store, `${config.publicUrl}/oauth/callback`);
 const t3 = new T3Client(config.t3McpUrl, auth);
 const tasks = new Tasks(t3, config);
-const slack = config.slack ? new SlackBridge(config.slack, store, tasks) : undefined;
+const slack = config.slack ? new SlackBridge(config.slack, store, tasks, { waitTimeoutMs: config.waitTimeoutMs }) : undefined;
 
 function authorized(request: Request): boolean {
 	const header = request.headers.get("authorization") ?? "";
@@ -82,7 +82,7 @@ async function route(request: Request): Promise<Response> {
 		if (taskMatch[2] === "/messages" && request.method === "POST") {
 			const body = await json<{ message?: string }>(request);
 			if (!body.message?.trim()) throw new UserError("`message` is required.");
-			return Response.json(await tasks.send(taskId, body.message), { status: 202 });
+			return Response.json((await tasks.send(taskId, body.message)).raw, { status: 202 });
 		}
 		if (taskMatch[2] === "/wait" && request.method === "POST") {
 			return Response.json(await tasks.waitForResult(taskId));
@@ -109,3 +109,8 @@ Bun.serve({
 	},
 });
 console.log(`t3-bridge listening on :${config.port}${slack ? " (Slack on)" : ""}`);
+// Answers that were still being waited for when the previous process stopped are posted when they arrive.
+if (slack) {
+	const resumed = slack.resumeWaits();
+	if (resumed > 0) console.log(`resumed ${resumed} Slack answer wait(s)`);
+}

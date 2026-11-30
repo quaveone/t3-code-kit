@@ -34,4 +34,10 @@ describe("loadConfig", () => {
 		});
 		expect([...(config.slack?.allowedUsers ?? [])]).toEqual(["U1", "U2"]);
 	});
+	test("reads SLACK_THREAD_MODE, default all", () => {
+		const slack = { ...base, SLACK_BOT_TOKEN: "xoxb", SLACK_SIGNING_SECRET: "s", SLACK_ALLOWED_USERS: "U1" };
+		expect(loadConfig(slack).slack?.threadMode).toBe("all");
+		expect(loadConfig({ ...slack, SLACK_THREAD_MODE: "mentions" }).slack?.threadMode).toBe("mentions");
+		expect(() => loadConfig({ ...slack, SLACK_THREAD_MODE: "never" })).toThrow("SLACK_THREAD_MODE");
+	});
 });
