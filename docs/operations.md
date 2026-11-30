@@ -35,8 +35,9 @@ The health check `GET /` covers restarts.
 - Back up the T3 volume with your platform's volume snapshots (hourly is a good default). A crash-consistent
   snapshot restores T3's SQLite cleanly; this was verified with a restore drill.
 - To recover, restore a snapshot into a **new** environment, check the projects in the T3 app, then switch over.
-- The bridge volume holds only the OAuth grant and Slack thread links. Losing it means signing the bridge in again;
-  old Slack threads stop mapping to their T3 threads.
+- The bridge volume holds the OAuth grant, the Slack thread links, the answers it is waiting for and the alert
+  ledger. Losing it means signing the bridge in again; old Slack threads stop mapping to their T3 threads, answers
+  of runs in progress are not posted, and alerts already handled can start a thread again.
 
 ## Upgrades
 
@@ -53,6 +54,7 @@ deploying an older tag over the same volume.
 | `GH_TOKEN` | Create a new token, update the variable, redeploy. |
 | MCP keys in `MCP_SERVERS_JSON` | Regenerate the key, update its variable, redeploy. |
 | `BRIDGE_TOKEN` | Generate a new value, update the bridge and every client. |
+| `BRIDGE_AGENT_TOKEN` | Generate a new value, update the bridge and the T3 server's environment. |
 | Bridge T3 grant | `POST /v1/t3/login` and approve again (every 30 days). |
 | Slack signing secret or bot token | Regenerate in the Slack app settings, update the bridge, redeploy. |
 
@@ -67,6 +69,11 @@ deploying an older tag over the same volume.
 | Bridge returns 503 "not signed in" | The 30-day grant expired, or T3's state was replaced. Sign in again. |
 | Bridge answers 500 right after T3 restarted | Old MCP session; the bridge reconnects once automatically. Retry. |
 | Slack mention gets no answer | Check the bot is in the channel, the user is in `SLACK_ALLOWED_USERS`, and the access log shows `POST /slack/events` returning 200. |
+| A plain Slack reply gets no 👀 | The thread is in `mentions` mode. Mention the bot, or mention it with `watch`. `status` shows the mode. |
+| The bot posts `Sent to the same T3 thread. Working on it…` instead of reacting | The Slack app lacks `reactions:write`. Update the app from the manifest and reinstall it. |
+| A file is listed as "not attached" | The app lacks `files:read`, or the file is over 10 MB. |
+| An alert gets 🔁 and no thread | The alert ledger saw the same alert within `SLACK_ALERT_DEDUPE_HOURS`. `GET /v1/slack/alerts` shows the thread handling it. |
+| `POST /v1/slack/posts` returns 403 or 404 | The channel is not in `SLACK_POST_CHANNELS`, or the list is empty. |
 | Slack verification of the request URL fails | The bridge lacks `SLACK_SIGNING_SECRET`. Set the Slack variables first, then add event subscriptions. |
 | Pod stays `Pending` with no node | The volume could not be provisioned in that region. Try another region and report it to your platform. |
 | A restored environment does not start | A source-built environment waits for a code upload, and its first deploy can fail while the volume restores. Redeploy once. |

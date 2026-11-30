@@ -13,7 +13,7 @@
 | Component | What it is | State |
 | --- | --- | --- |
 | T3 server (`image/`) | Unmodified T3 Code stable release running `t3 serve`, plus Claude Code, `git` and `gh`. | SQLite, worktrees, repositories and Claude settings under `/data`. |
-| Bridge (`bridge/`) | Small Bun service: REST API and Slack Events API in front of T3's MCP endpoint. Optional. | One SQLite file: the OAuth grant and the Slack-thread-to-T3-thread map. |
+| Bridge (`bridge/`) | Small Bun service: REST API and Slack Events API in front of T3's MCP endpoint. Optional. | One SQLite file: the OAuth grant, the Slack-thread-to-T3-thread map with each thread's watch mode, the answers it is waiting for, posted questions and the alert ledger. |
 | T3 apps | Desktop, web and mobile clients from upstream. They pair with the server directly. | None on the server side. |
 
 ## How a request flows
@@ -38,8 +38,9 @@ People can open the same threads at any time in the T3 apps and continue there.
   repository). The T3 apps connect to many servers at once.
 - **Subscription only.** Claude Code runs on a Claude Pro or Max subscription token. The image refuses API keys.
   See [claude-subscription.md](claude-subscription.md).
-- **The bridge has no model.** Routing is deterministic: `[project] message` starts a thread, replies continue it.
-  All reasoning happens inside T3.
+- **The bridge has no model.** Routing is deterministic: `[project] message` starts a thread, replies continue it,
+  and a short list of exact commands (`watch`, `unwatch`, `stop`, `status`) is handled by the bridge itself. All
+  reasoning happens inside T3. See the [Slack integration visual guide](slack-integration.html).
 
 ## Why the bridge uses MCP with OAuth
 

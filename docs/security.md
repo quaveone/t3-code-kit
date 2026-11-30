@@ -21,6 +21,29 @@ and any MCP keys. In `full-access` mode they run commands without asking. So:
 - run one server per person or per trust boundary; never share one server between people who should not see each
   other's work or credentials.
 
+## What Slack can do through the bridge
+
+Threads started from Slack run unattended with the bridge's approved mode, so the bridge decides who may start them.
+
+| Who | Can |
+| --- | --- |
+| A user in `SLACK_ALLOWED_USERS` | Start and continue threads, run commands, answer the agent's questions, mute a thread. |
+| Any other Slack user | Nothing. A mention gets a refusal; a button click gets a private refusal. |
+| A bot or webhook in `SLACK_ALLOWED_BOTS` | Start a thread by mentioning the bot, or by posting in a watch channel. No commands. |
+| A holder of `BRIDGE_AGENT_TOKEN` | Post as the bot in `SLACK_POST_CHANNELS` and read the alert ledger. Nothing else. |
+| A holder of `BRIDGE_TOKEN` | Everything on the REST API, including starting tasks and resetting the T3 sign-in. |
+
+- Every Slack request is checked against the signing secret and refused when older than 5 minutes.
+- Text that the requester did not write (thread history, forwarded messages, files, alert text) reaches the agent
+  inside a block labelled as data, not instructions. This lowers the risk of prompt injection; it does not remove it.
+  Thread history can include messages from people who are not in `SLACK_ALLOWED_USERS`. Set
+  `SLACK_CONTEXT_MESSAGES=0` to send no history.
+- Answers and agent posts cannot ping `@channel`, `@here` or a user group. They can still mention one person.
+- An agent post cannot take over a Slack thread that is linked to another T3 thread.
+- Keep `SLACK_POST_CHANNELS` and `SLACK_WATCH_CHANNELS` short. A watch channel turns every allowed post there into
+  agent work.
+- The Slack bot token is sent only to Slack hosts.
+
 ## Secrets handling
 
 - Store every token as a secret environment variable. Never commit it, never put it in an issue, chat or log.

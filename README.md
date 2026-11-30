@@ -191,6 +191,75 @@ Send the person:
 
 For Slack and a REST API on top of the server, add the [bridge](docs/bridge.md).
 
+## Work from Slack
+
+With the [bridge](docs/bridge.md) deployed, a Slack thread and a T3 thread stay linked: people ask in Slack, the
+agent works in T3, and the answer comes back to the same Slack thread.
+
+**See it in one page:** the [Slack integration visual guide](docs/slack-integration.html)
+([open it rendered](https://htmlpreview.github.io/?https://github.com/quaveone/t3-code-kit/blob/main/docs/slack-integration.html)).
+
+```text
+@T3 [web] the nightly sync stopped creating events, find out why
+```
+
+### Ask and follow up
+
+| Feature | What happens |
+| --- | --- |
+| Mention to start | `@T3 [project] what to do` starts a T3 thread in a fresh worktree and answers in the Slack thread. |
+| Reply to continue | A reply in that Slack thread goes to the same T3 thread. |
+| Direct messages | A DM to the bot needs no mention. |
+| Project per channel | `SLACK_CHANNEL_PROJECTS` gives each channel a default project, so `[project]` is optional. |
+| Status by reaction | 👀 while the agent works, then ✅ or ❌. No "working on it" messages. |
+| Readable answers | Markdown becomes Slack formatting. Long answers are split, not cut. |
+| Questions as buttons | When the agent asks something, the options are buttons in the thread. |
+| App Home | The bot's Home tab lists the linked threads with status and links. |
+
+### Control what the bot follows
+
+Mention the bot with one of these as the whole message. The bridge handles them itself; they never reach the agent.
+
+| Command | What it does |
+| --- | --- |
+| `unwatch` (or `mute`, `stop watching`, or a 🔇 reaction) | Only replies that mention the bot go to T3. The link stays. |
+| `watch` (or `unmute`, or removing 🔇) | Every reply in the thread goes to T3 again. |
+| `watch <T3 thread link>` | Links this Slack thread to an existing T3 thread. |
+| `stop` (or `interrupt`, `cancel`) | Stops the run, like the Stop button in T3. |
+| `status` | Title, status, link and watch mode. |
+| `help` | The list of commands. |
+
+`SLACK_THREAD_MODE=mentions` makes "mentions only" the default for new threads.
+
+### What the agent sees
+
+| Feature | What happens |
+| --- | --- |
+| Who asked | Every prompt names the Slack user and links the message. |
+| Thread context | A mention inside an existing Slack thread brings the thread so far. |
+| Catch-up | In "mentions only" mode, a mention brings the replies the agent missed. |
+| Files | Text files go inline; images and other files are attached in T3. |
+| Forwarded messages | A forwarded message or attachment is passed as labelled data. |
+
+### Reports and alerts
+
+| Feature | What happens |
+| --- | --- |
+| Posts from agents | `POST /v1/slack/posts` lets an agent report to an allowed channel. Replies to the report go back to the thread that wrote it. |
+| Agent token | `BRIDGE_AGENT_TOKEN` can post and read the alert ledger, and nothing else. |
+| Alert channels | In `SLACK_WATCH_CHANNELS`, every alert starts a thread, with no mention. |
+| Alert ledger | A repeated alert gets 🔁 and no second thread. `GET /v1/slack/alerts` lists what is already being handled. |
+
+### What keeps it safe and reliable
+
+- Only users in `SLACK_ALLOWED_USERS` and bots in `SLACK_ALLOWED_BOTS` can cause anything to reach an agent.
+- Text that is not the requester's own message reaches the agent in a block labelled as data, not instructions.
+- Answers and agent posts cannot ping `@channel`, `@here` or a user group.
+- One waiter per T3 thread, stored in SQLite: a bridge redeploy during a run still delivers the answer, once.
+
+Setup, every variable, the Slack scopes and the upgrade steps for an existing Slack app are in
+[docs/bridge.md](docs/bridge.md).
+
 ## Run with Docker
 
 ```sh
@@ -210,7 +279,8 @@ More in [docs/setup-docker.md](docs/setup-docker.md).
 | [Set up on Quave ONE](docs/setup-quave-one.md) | Building from source, the restore drill, secrets handling for agents |
 | [Run with Docker](docs/setup-docker.md) | Any Linux host with Docker |
 | [Claude on a subscription](docs/claude-subscription.md) | Creating, checking and rotating the subscription token |
-| [The bridge: REST and Slack](docs/bridge.md) | Configuration, OAuth sign-in, REST API reference, Slack app setup |
+| [The bridge: REST and Slack](docs/bridge.md) | Configuration, OAuth sign-in, REST API reference, Slack app setup, commands, watch modes, alerts |
+| [Slack integration visual guide](docs/slack-integration.html) | One page with diagrams: what reaches T3, watch modes, reports, alerts ([rendered](https://htmlpreview.github.io/?https://github.com/quaveone/t3-code-kit/blob/main/docs/slack-integration.html)) |
 | [Releases and automatic updates](docs/releases.md) | Tags, the automatic release chain, auto-deploy, rollback |
 | [Operations](docs/operations.md) | Capacity numbers, monitoring, backups, upgrades, rotation, troubleshooting |
 | [Architecture](docs/architecture.md) | How the pieces fit and why |
