@@ -37,6 +37,26 @@ describe("Store", () => {
 		expect(store.slackThread("C1", "1.0")).toEqual({ t3ThreadId: "thread-2", mode: "all" });
 	});
 
+	test("an old database gains last_ts; the last forwarded ts only moves forward", () => {
+		const path = join(dir, "before-last-ts.sqlite");
+		const old = new Database(path, { create: true });
+		old.exec(
+			`CREATE TABLE slack_threads (channel TEXT NOT NULL, thread_ts TEXT NOT NULL, t3_thread_id TEXT NOT NULL,
+			created_at TEXT NOT NULL DEFAULT (datetime('now')), mode TEXT NOT NULL DEFAULT 'all', PRIMARY KEY (channel, thread_ts))`,
+		);
+		old.query("INSERT INTO slack_threads (channel, thread_ts, t3_thread_id, mode) VALUES ('C1', '1.0', 'thread-1', 'mentions')").run();
+		old.close();
+		const store = new Store(path);
+		expect(store.slackThread("C1", "1.0")).toEqual({ t3ThreadId: "thread-1", mode: "mentions" });
+		store.setLastForwarded("C1", "1.0", "1700000000.000200");
+		store.setLastForwarded("C1", "1.0", "1700000000.000100");
+		expect(store.slackThread("C1", "1.0")?.lastTs).toBe("1700000000.000200");
+		store.setLastForwarded("C1", "1.0", "1700000001.000001");
+		expect(new Store(path).slackThread("C1", "1.0")).toEqual({ t3ThreadId: "thread-1", mode: "mentions", lastTs: "1700000001.000001" });
+		store.setLastForwarded("C1", "9.9", "1.0");
+		expect(store.slackThread("C1", "9.9")).toBeUndefined();
+	});
+
 	test("records the bridge's posts", () => {
 		const store = new Store(":memory:");
 		store.recordBotPost("C1", "2.0", "1.0");

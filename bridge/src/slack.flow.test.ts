@@ -18,7 +18,12 @@ const slackApi = Bun.serve({
 	async fetch(request) {
 		const path = new URL(request.url).pathname;
 		if (path === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
-		const body = (await request.json()) as Record<string, string>;
+		// Write methods send JSON; read methods (users.info, chat.getPermalink, ...) send a form.
+		const body = (
+			request.headers.get("content-type")?.startsWith("application/json")
+				? await request.json()
+				: Object.fromEntries(new URLSearchParams(await request.text()))
+		) as Record<string, string>;
 		if (path === "/chat.postMessage") {
 			const ts = `900.${++nextTs}`;
 			posts.push({ channel: body.channel as string, thread_ts: body.thread_ts, text: body.text as string, ts });
@@ -44,6 +49,14 @@ const secret = "signing-secret";
 type Gate = { result: Partial<WaitResult>; release?: Promise<void> };
 
 /**
+ * The requester's words in a prompt the bridge built: the paragraph after the "Slack message from" header line.
+ * These flow tests assert on what was asked; `slack.inbound.test.ts` covers the full prompt.
+ */
+function requestOf(prompt: string): string {
+	return prompt.startsWith("Slack message from ") ? (prompt.split("\n\n")[1] ?? "") : prompt;
+}
+
+/**
  * A fake task layer. Each start/send returns the run id from `nextSend` (default: a new run, `started`), and each
  * run's wait resolves with `answer for <thread> <run>` unless a test holds it with a gate.
  */
@@ -61,12 +74,12 @@ function fakeTasks() {
 		]),
 	};
 	const tasks = {
-		async start(request: { project?: string; message: string }) {
-			calls.push(`start:${request.project ?? "default"}:${request.message}`);
-			return { taskId: "thread-1", projectId: "p1", title: request.message, runId: `run-${++runCounter}`, raw: {} };
+		async start(request: { project?: string; message: string; title?: string }) {
+			calls.push(`start:${request.project ?? "default"}:${requestOf(request.message)}`);
+			return { taskId: "thread-1", projectId: "p1", title: request.title ?? request.message, runId: `run-${++runCounter}`, raw: {} };
 		},
 		async send(taskId: string, message: string) {
-			calls.push(`send:${taskId}:${message}`);
+			calls.push(`send:${taskId}:${requestOf(message)}`);
 			const next = state.nextSend ?? { runId: `run-${++runCounter}`, delivery: "started" };
 			state.nextSend = undefined;
 			return { ...next, raw: {} };
@@ -111,6 +124,8 @@ function makeBridge(options: { store?: Store; config?: Partial<SlackConfig>; wai
 			allowedUsers: new Set(["U1"]),
 			allowedBots: new Set(["BHOOK"]),
 			threadMode: "all",
+			contextMessages: 30,
+			channelProjects: new Map(),
 			...options.config,
 		},
 		store,

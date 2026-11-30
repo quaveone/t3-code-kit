@@ -8,6 +8,13 @@ export type SlackConfig = {
 	allowedBots: Set<string>;
 	/** SLACK_THREAD_MODE: how a newly linked Slack thread forwards replies (`all` or `mentions`). */
 	threadMode: "all" | "mentions";
+	/**
+	 * SLACK_CONTEXT_MESSAGES: how many earlier Slack messages go into a prompt as context (the thread so far on a first
+	 * mention, the replies skipped since the last forwarded one on a later mention). 0 turns context off.
+	 */
+	contextMessages: number;
+	/** SLACK_CHANNEL_PROJECTS: the T3 project a channel uses when a message names none (`[project]`). */
+	channelProjects: Map<string, string>;
 };
 
 export type Config = {
@@ -42,6 +49,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 	const threadMode = (env.SLACK_THREAD_MODE?.trim() || "all") as SlackConfig["threadMode"];
 	if (threadMode !== "all" && threadMode !== "mentions") throw new Error("SLACK_THREAD_MODE must be all or mentions");
 
+	const contextMessages = Number(env.SLACK_CONTEXT_MESSAGES?.trim() || 30);
+	if (!Number.isInteger(contextMessages) || contextMessages < 0 || contextMessages > 1000) {
+		throw new Error("SLACK_CONTEXT_MESSAGES must be a whole number from 0 to 1000");
+	}
+	const channelProjects = parseChannelProjects(env.SLACK_CHANNEL_PROJECTS ?? "");
+
 	const slackKeys = ["SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "SLACK_ALLOWED_USERS"];
 	const slackSet = slackKeys.filter((key) => env[key]?.trim());
 	if (slackSet.length > 0 && slackSet.length < slackKeys.length) {
@@ -73,7 +86,22 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 						allowedUsers: new Set(required(env, "SLACK_ALLOWED_USERS").split(/[\s,]+/).filter(Boolean)),
 						allowedBots: new Set((env.SLACK_ALLOWED_BOTS ?? "").split(/[\s,]+/).filter(Boolean)),
 						threadMode,
+						contextMessages,
+						channelProjects,
 					}
 				: undefined,
 	};
+}
+
+/** Parses `C123=web,C456=api` (commas or whitespace between entries). */
+function parseChannelProjects(value: string): Map<string, string> {
+	const map = new Map<string, string>();
+	for (const entry of value.split(/[\s,]+/).filter(Boolean)) {
+		const match = entry.match(/^([CGD][A-Z0-9]+)=(.+)$/);
+		if (!match?.[1] || !match[2]) {
+			throw new Error(`SLACK_CHANNEL_PROJECTS entries must look like C0123456789=project, got "${entry}"`);
+		}
+		map.set(match[1], match[2]);
+	}
+	return map;
 }

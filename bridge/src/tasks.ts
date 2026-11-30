@@ -22,7 +22,16 @@ export type TaskRequest = {
 	/** Run in a new worktree from this ref. `null` runs in the project checkout. */
 	baseRef?: string | null;
 	clientRequestId?: string;
+	/** Files already uploaded with `uploadAttachment` (at most 8). */
+	attachments?: T3Attachment[];
 };
+
+/** An uploaded file as `t3_thread_launch` and `t3_thread_send_attachments` take it. */
+export type T3Attachment = { type: "image" | "file"; id: string; name: string; mimeType: string; sizeBytes: number };
+
+/** Image types T3 sends to the model as images; any other file goes as a `file` attachment. */
+const IMAGE_MIME_TYPES = new Set(["image/gif", "image/jpeg", "image/png", "image/webp"]);
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 /** What `t3_thread_send` reports. Older T3 servers may leave out `runId` and `delivery`. */
 export type SendResult = {
@@ -92,8 +101,12 @@ export class Tasks {
 	/** Resolves a project by id or case-insensitive title, falling back to DEFAULT_PROJECT. */
 	async resolveProject(nameOrId: string | undefined): Promise<Project> {
 		const wanted = (nameOrId ?? this.config.defaultProject)?.toLowerCase();
-		if (!wanted) throw new UserError("No project given and DEFAULT_PROJECT is not set.");
 		const projects = await this.projects();
+		if (!wanted) {
+			throw new UserError(
+				`No project given and DEFAULT_PROJECT is not set. Name one as \`[project]\`. Known: ${projects.map((p) => p.title).join(", ")}`,
+			);
+		}
 		const match = projects.find((p) => p.id.toLowerCase() === wanted || p.title.toLowerCase() === wanted);
 		if (!match) {
 			throw new UserError(`Unknown project "${nameOrId}". Known: ${projects.map((p) => p.title).join(", ")}`);
@@ -115,6 +128,7 @@ export class Tasks {
 			runtimeMode: this.config.runtimeMode,
 			...(baseRef ? { workspaceStrategy: { type: "worktree", baseRef, startFromOrigin: true } } : {}),
 			...(request.clientRequestId ? { clientRequestId: request.clientRequestId } : {}),
+			...(request.attachments?.length ? { attachments: request.attachments } : {}),
 		});
 		const taskId = threadIdOf(raw);
 		if (!taskId) throw new Error(`T3 did not return a thread id: ${JSON.stringify(raw).slice(0, 300)}`);
@@ -129,6 +143,40 @@ export class Tasks {
 			status: stringField(raw, "status"),
 			raw,
 		};
+	}
+
+	/**
+	 * Sends a follow-up with uploaded files through `t3_thread_send_attachments` (always mode `auto`). It returns the
+	 * run like `send` but no `delivery`.
+	 */
+	async sendAttachments(taskId: string, message: string, attachments: T3Attachment[]): Promise<SendResult> {
+		const raw = await this.t3.call("t3_thread_send_attachments", { threadId: taskId, message, attachments });
+		return { runId: stringField(raw, "runId"), status: stringField(raw, "status"), raw };
+	}
+
+	/**
+	 * Uploads one file to T3: `t3_attachment_prepare_upload` signs an upload URL, the exact bytes are POSTed there
+	 * (the signed URL is the credential; T3 does not ask for the OAuth token on that route), and the returned
+	 * attachment goes on a launch or `sendAttachments`. The relative URL is resolved against T3_MCP_URL, which the
+	 * bridge knows it can reach; T3's absolute `uploadUrl` is the fallback.
+	 */
+	async uploadAttachment(file: { name: string; mimeType: string; bytes: Uint8Array<ArrayBuffer> }): Promise<T3Attachment> {
+		const sizeBytes = file.bytes.byteLength;
+		const mimeType = (file.mimeType.trim() || "application/octet-stream").slice(0, 100);
+		const type = IMAGE_MIME_TYPES.has(mimeType.toLowerCase()) && sizeBytes <= MAX_IMAGE_BYTES ? "image" : "file";
+		const name = file.name.trim().slice(0, 255) || "file";
+		const prepared = await this.t3.call("t3_attachment_prepare_upload", { upload: { type, name, mimeType, sizeBytes } });
+		const id = stringField(prepared, "attachmentId");
+		const relativeUrl = stringField(prepared, "relativeUrl");
+		const uploadUrl = relativeUrl ? new URL(relativeUrl, this.config.t3McpUrl).toString() : stringField(prepared, "uploadUrl");
+		if (!id || !uploadUrl) throw new Error("T3 did not return an upload URL");
+		const response = await fetch(uploadUrl, {
+			method: "POST",
+			headers: { "Content-Type": mimeType, "Content-Length": String(sizeBytes) },
+			body: file.bytes,
+		});
+		if (!response.ok) throw new Error(`T3 refused the upload (HTTP ${response.status})`);
+		return { type, id, name, mimeType, sizeBytes };
 	}
 
 	/** One `t3_thread_read` for a thread's title, status and link. Throws when T3 does not know the thread. */

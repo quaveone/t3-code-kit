@@ -40,4 +40,24 @@ describe("loadConfig", () => {
 		expect(loadConfig({ ...slack, SLACK_THREAD_MODE: "mentions" }).slack?.threadMode).toBe("mentions");
 		expect(() => loadConfig({ ...slack, SLACK_THREAD_MODE: "never" })).toThrow("SLACK_THREAD_MODE");
 	});
+	test("reads SLACK_CONTEXT_MESSAGES, default 30, 0 turns it off", () => {
+		const slack = { ...base, SLACK_BOT_TOKEN: "xoxb", SLACK_SIGNING_SECRET: "s", SLACK_ALLOWED_USERS: "U1" };
+		expect(loadConfig(slack).slack?.contextMessages).toBe(30);
+		expect(loadConfig({ ...slack, SLACK_CONTEXT_MESSAGES: "0" }).slack?.contextMessages).toBe(0);
+		expect(loadConfig({ ...slack, SLACK_CONTEXT_MESSAGES: " 50 " }).slack?.contextMessages).toBe(50);
+		expect(() => loadConfig({ ...slack, SLACK_CONTEXT_MESSAGES: "-1" })).toThrow("SLACK_CONTEXT_MESSAGES");
+		expect(() => loadConfig({ ...slack, SLACK_CONTEXT_MESSAGES: "lots" })).toThrow("SLACK_CONTEXT_MESSAGES");
+	});
+	test("reads SLACK_CHANNEL_PROJECTS as channel=project pairs", () => {
+		const slack = { ...base, SLACK_BOT_TOKEN: "xoxb", SLACK_SIGNING_SECRET: "s", SLACK_ALLOWED_USERS: "U1" };
+		expect(loadConfig(slack).slack?.channelProjects.size).toBe(0);
+		const config = loadConfig({ ...slack, SLACK_CHANNEL_PROJECTS: "C01ABC=web, G02DEF=my-api,D03=notes" });
+		expect([...(config.slack?.channelProjects ?? [])]).toEqual([
+			["C01ABC", "web"],
+			["G02DEF", "my-api"],
+			["D03", "notes"],
+		]);
+		expect(() => loadConfig({ ...slack, SLACK_CHANNEL_PROJECTS: "general=web" })).toThrow("SLACK_CHANNEL_PROJECTS");
+		expect(() => loadConfig({ ...slack, SLACK_CHANNEL_PROJECTS: "C01ABC=" })).toThrow("SLACK_CHANNEL_PROJECTS");
+	});
 });

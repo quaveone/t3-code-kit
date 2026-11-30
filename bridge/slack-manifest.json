@@ -4,7 +4,8 @@
     "description": "Starts and continues T3 Code threads from Slack."
   },
   "features": {
-    "bot_user": { "display_name": "T3", "always_online": true }
+    "bot_user": { "display_name": "T3", "always_online": true },
+    "app_home": { "messages_tab_enabled": true, "messages_tab_read_only_enabled": false }
   },
   "oauth_config": {
     "scopes": {
@@ -15,14 +16,17 @@
         "groups:history",
         "channels:join",
         "reactions:read",
-        "reactions:write"
+        "reactions:write",
+        "im:history",
+        "files:read",
+        "users:read"
       ]
     }
   },
   "settings": {
     "event_subscriptions": {
       "request_url": "https://BRIDGE_HOST/slack/events",
-      "bot_events": ["app_mention", "message.channels", "message.groups", "reaction_added", "reaction_removed"]
+      "bot_events": ["app_mention", "message.channels", "message.groups", "message.im", "reaction_added", "reaction_removed"]
     },
     "org_deploy_enabled": false,
     "socket_mode_enabled": false,

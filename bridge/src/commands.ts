@@ -43,6 +43,7 @@ export const HELP_TEXT = [
 	"• `status`: the T3 thread's title, status, link and the watch mode.",
 	"• `help`: this list.",
 	"A 🔇 reaction on one of my messages also mutes the thread; removing it unmutes.",
+	"In a direct message to me, no mention is needed.",
 	"Anything else you write to me goes to T3.",
 ].join("\n");
 

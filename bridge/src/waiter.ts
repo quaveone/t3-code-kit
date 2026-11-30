@@ -1,3 +1,4 @@
+import { splitForSlack, toSlackMrkdwn } from "./format.ts";
 import type { Store, WaitMessage } from "./store.ts";
 import type { Tasks, WaitResult } from "./tasks.ts";
 
@@ -139,8 +140,7 @@ export class Waiter {
 		const superseded = SUPERSEDED_STATUSES.has(result.status) && this.store.hasWaitRunAfter(taskId, seq);
 		const alreadyPosted = result.itemId !== undefined && result.itemId === this.store.lastPostedItem(taskId);
 		if (target && !superseded && !alreadyPosted) {
-			const header = `*${result.status}*${result.link ? ` · ${result.link}` : ""}\n`;
-			await this.output.post(target.channel, target.threadTs, header + truncate(result.reply));
+			for (const part of answerMessages(taskId, result)) await this.output.post(target.channel, target.threadTs, part);
 			if (result.itemId) this.store.setLastPostedItem(taskId, result.itemId);
 		}
 		const ok = OK_STATUSES.has(result.status);
@@ -176,8 +176,22 @@ export class Waiter {
 	}
 }
 
-const MAX_SLACK_TEXT = 3500;
+/** Characters per answer message; leaves room under Slack's 4,000 for the status header and the "cut" line. */
+const ANSWER_PART_CHARS = 3_400;
 
-function truncate(text: string): string {
-	return text.length <= MAX_SLACK_TEXT ? text : `${text.slice(0, MAX_SLACK_TEXT)}\n… (cut; full answer in T3)`;
+/**
+ * A T3 answer as Slack messages: GitHub Markdown converted to Slack mrkdwn and split into at most four parts. The
+ * first part starts with the status header (already mrkdwn, so it is not converted); when the answer does not fit,
+ * the last part ends with a link to the full answer in T3.
+ */
+export function answerMessages(taskId: string, result: { status: string; reply: string; link?: string }): string[] {
+	const header = `*${result.status}*${result.link ? ` · ${result.link}` : ""}`;
+	const { parts, truncated } = splitForSlack(toSlackMrkdwn(result.reply), { maxChars: ANSWER_PART_CHARS });
+	if (parts.length === 0) parts.push("(no reply text)");
+	if (truncated) {
+		const where = result.link ? `<${result.link}|open the T3 thread>` : `T3 thread \`${taskId}\``;
+		parts[parts.length - 1] += `\n_… cut here. Full answer in T3: ${where}_`;
+	}
+	parts[0] = `${header}\n${parts[0]}`;
+	return parts;
 }

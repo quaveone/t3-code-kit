@@ -6,7 +6,8 @@ import { Database } from "bun:sqlite";
  */
 export type ThreadMode = "all" | "mentions";
 
-export type SlackThreadLink = { t3ThreadId: string; mode: ThreadMode };
+/** `lastTs` is the newest Slack message the bridge forwarded from this thread, when known. */
+export type SlackThreadLink = { t3ThreadId: string; mode: ThreadMode; lastTs?: string };
 
 /** A durable wait: the bridge posts this T3 thread's answers in this Slack thread until its runs settle. */
 export type WaitRow = { t3ThreadId: string; channel: string; threadTs: string; deadline: number };
@@ -39,6 +40,8 @@ export class Store {
 		);
 		// Links made before thread modes existed keep forwarding every reply.
 		this.addColumn("slack_threads", "mode", "TEXT NOT NULL DEFAULT 'all'");
+		// The newest forwarded message, so a later mention can catch T3 up on the replies skipped in between.
+		this.addColumn("slack_threads", "last_ts", "TEXT");
 		// The bridge's own posts, so a reaction (which names only channel and ts) finds its Slack thread.
 		this.db.exec(
 			`CREATE TABLE IF NOT EXISTS slack_posts (
@@ -110,10 +113,23 @@ export class Store {
 	/** The T3 thread and watch mode a Slack thread is linked to. */
 	slackThread(channel: string, threadTs: string): SlackThreadLink | undefined {
 		const row = this.db
-			.query("SELECT t3_thread_id, mode FROM slack_threads WHERE channel = ? AND thread_ts = ?")
-			.get(channel, threadTs) as { t3_thread_id: string; mode: string } | null;
+			.query("SELECT t3_thread_id, mode, last_ts FROM slack_threads WHERE channel = ? AND thread_ts = ?")
+			.get(channel, threadTs) as { t3_thread_id: string; mode: string; last_ts: string | null } | null;
 		if (!row) return undefined;
-		return { t3ThreadId: row.t3_thread_id, mode: row.mode === "mentions" ? "mentions" : "all" };
+		return {
+			t3ThreadId: row.t3_thread_id,
+			mode: row.mode === "mentions" ? "mentions" : "all",
+			...(row.last_ts ? { lastTs: row.last_ts } : {}),
+		};
+	}
+
+	/** Records the newest Slack message forwarded from a linked thread. An older ts never replaces a newer one. */
+	setLastForwarded(channel: string, threadTs: string, ts: string): void {
+		this.db
+			.query(
+				"UPDATE slack_threads SET last_ts = ? WHERE channel = ? AND thread_ts = ? AND (last_ts IS NULL OR CAST(last_ts AS REAL) < CAST(? AS REAL))",
+			)
+			.run(ts, channel, threadTs, ts);
 	}
 
 	/** Links (or relinks) a Slack thread to a T3 thread. */

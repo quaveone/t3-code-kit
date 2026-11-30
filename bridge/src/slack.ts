@@ -2,6 +2,8 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { type Command, HELP_TEXT, parseCommand, parseMention } from "./commands.ts";
 import type { SlackConfig } from "./config.ts";
 import { isPermissionError, SlackApi } from "./slack-api.ts";
+import { decodeSlackText, type SlackAttachment, type SlackFile } from "./slack-content.ts";
+import { type InboundRequest, SlackInbound } from "./slack-inbound.ts";
 import type { Store, ThreadMode, WaitMessage } from "./store.ts";
 import { type Tasks, UserError } from "./tasks.ts";
 import { Waiter, type WaiterOptions } from "./waiter.ts";
@@ -35,19 +37,43 @@ type SlackEvent = {
 	subtype?: string;
 	text?: string;
 	channel?: string;
+	/** `im` for a direct message to the bot. */
+	channel_type?: string;
 	ts?: string;
 	thread_ts?: string;
+	username?: string;
+	bot_profile?: { name?: string };
+	files?: SlackFile[];
+	attachments?: SlackAttachment[];
 	/** reaction_added / reaction_removed */
 	reaction?: string;
 	item?: { type?: string; channel?: string; ts?: string };
 };
 
-/** Subtypes that are still a person's ordinary message. A reply also sent to the channel is one. */
-const PLAIN_SUBTYPES = new Set(["thread_broadcast"]);
+/**
+ * Subtypes that are still a person's ordinary message: a reply also sent to the channel, and a message with files.
+ */
+const PLAIN_SUBTYPES = new Set(["thread_broadcast", "file_share"]);
+
+/** How an accepted message reached the bridge. */
+type Trigger = {
+	/** The message mentions the bot (or is a DM), so it may be a bridge command. */
+	commands: boolean;
+	/** The message is a mention, so a link in `mentions` mode catches T3 up on the replies it skipped. */
+	mention: boolean;
+	/** A direct message to the bot: no mention needed, and its threads always forward every reply. */
+	dm: boolean;
+};
+
+/** A direct message to the bot. DM channel ids start with D; `message.im` events also say `channel_type: "im"`. */
+function isDirectMessage(event: SlackEvent): boolean {
+	return event.channel_type === "im" || Boolean(event.channel?.startsWith("D"));
+}
 
 export class SlackBridge {
 	readonly api: SlackApi;
 	readonly waiter: Waiter;
+	readonly inbound: SlackInbound;
 	private botUserId: Promise<string | undefined> | undefined;
 	/** Set after reactions.add fails for a missing scope, so status falls back to text without retrying each time. */
 	private reactionsUnavailable = false;
@@ -59,6 +85,7 @@ export class SlackBridge {
 		options: Partial<WaiterOptions> = {},
 	) {
 		this.api = new SlackApi(config.apiUrl, config.botToken);
+		this.inbound = new SlackInbound(this.api, tasks, { contextMessages: config.contextMessages });
 		this.waiter = new Waiter(
 			store,
 			tasks,
@@ -124,7 +151,7 @@ export class SlackBridge {
 		}
 		if (await this.isAllowedBotMention(event)) {
 			// Bots and webhooks cannot run bridge commands; their text is always a prompt.
-			await this.run({ ...event, thread_ts: event.thread_ts ?? event.ts }, false);
+			await this.run(event, { commands: false, mention: true, dm: false });
 			return;
 		}
 		// Messages a person sends through another app carry a bot_id too, so only the bridge's own
@@ -132,6 +159,10 @@ export class SlackBridge {
 		if ((event.subtype && !PLAIN_SUBTYPES.has(event.subtype)) || !event.user || !event.channel || !event.ts) return;
 		const ownUserId = await this.ownUserId();
 		if (event.user === ownUserId) return;
+		if (isDirectMessage(event)) {
+			await this.onDirectMessage(event);
+			return;
+		}
 		const threadTs = event.thread_ts ?? event.ts;
 		const link = this.store.slackThread(event.channel, threadTs);
 		const isMention = event.type === "app_mention";
@@ -147,7 +178,22 @@ export class SlackBridge {
 			if (isMention) await this.post(event.channel, threadTs, "You are not allowed to use this bridge.");
 			return;
 		}
-		await this.run(event, isMention);
+		await this.run(event, { commands: isMention, mention: isMention, dm: false });
+	}
+
+	/**
+	 * A direct message needs no mention: a top-level DM starts a T3 thread (answered in a thread under it) and a
+	 * reply in that thread continues it. Slack sends no app_mention in a DM, and any that did arrive is skipped, so
+	 * the `message.im` copy is the only one acted on.
+	 */
+	private async onDirectMessage(event: SlackEvent): Promise<void> {
+		if (event.type !== "message") return;
+		const threadTs = event.thread_ts ?? (event.ts as string);
+		if (!this.config.allowedUsers.has(event.user as string)) {
+			await this.post(event.channel as string, threadTs, "You are not allowed to use this bridge.");
+			return;
+		}
+		await this.run(event, { commands: true, mention: false, dm: true });
 	}
 
 	/**
@@ -158,6 +204,8 @@ export class SlackBridge {
 		const channel = event.item?.channel;
 		const ts = event.item?.ts;
 		if (event.reaction !== REACTIONS.mute || !event.user || !channel || !ts) return;
+		// A DM thread always forwards every reply, so muting does not apply there.
+		if (channel.startsWith("D")) return;
 		if (!this.config.allowedUsers.has(event.user)) return;
 		const threadTs = this.store.threadOfBotPost(channel, ts);
 		if (!threadTs || !this.store.slackThread(channel, threadTs)) return;
@@ -173,34 +221,62 @@ export class SlackBridge {
 		);
 	}
 
-	/** Starts or continues the T3 thread for an event that already passed the access checks. */
-	private async run(event: SlackEvent, allowCommands: boolean): Promise<void> {
+	/**
+	 * Starts or continues the T3 thread for an event that already passed the access checks. The prompt carries who
+	 * asked, Slack context (the thread so far for a new T3 thread, skipped replies for a muted one), forwarded
+	 * messages and files; see `SlackInbound`.
+	 */
+	private async run(event: SlackEvent, trigger: Trigger): Promise<void> {
 		const channel = event.channel as string;
 		const ts = event.ts as string;
 		const threadTs = event.thread_ts ?? ts;
-		const command = allowCommands ? parseCommand(event.text ?? "") : undefined;
+		const command = trigger.commands ? parseCommand(event.text ?? "") : undefined;
 		if (command) {
-			await this.command(command, channel, threadTs);
+			await this.command(command, channel, threadTs, trigger.dm);
 			return;
 		}
-		const linked = this.store.t3ThreadFor(channel, threadTs);
-		const { project, message } = parseMention(event.text ?? "");
-		if (!message) {
-			await this.post(channel, threadTs, "Usage: `@T3 [project] what to do`. Reply in the thread to continue.");
+		const link = this.store.slackThread(channel, threadTs);
+		const parsed = parseMention(event.text ?? "");
+		const request = decodeSlackText(parsed.message);
+		const hasData = Boolean(event.files?.length || event.attachments?.length);
+		if (!request && !hasData) {
+			const usage = trigger.dm
+				? "Tell me what to do, optionally starting with `[project]`. Reply in the thread to continue."
+				: "Usage: `@T3 [project] what to do`. Reply in the thread to continue.";
+			await this.post(channel, threadTs, usage);
 			return;
 		}
+		// `[project]` in the message wins, then the channel's SLACK_CHANNEL_PROJECTS entry, then DEFAULT_PROJECT.
+		const project = parsed.project ?? this.config.channelProjects.get(channel);
+		const ownUserId = await this.ownUserId();
+		const inbound: InboundRequest = { channel, ts, threadTs, message: event, request, ownUserId };
 		try {
-			if (linked) {
-				const sent = await this.tasks.send(linked, message);
+			if (link) {
+				// Replies skipped while the link forwarded only mentions reach T3 as context with the next mention.
+				const catchUp = trigger.mention && !trigger.dm && link.mode === "mentions" && link.lastTs;
+				const built = await this.inbound.build({
+					...inbound,
+					...(catchUp ? { context: { kind: "catch-up", afterTs: link.lastTs as string } } : {}),
+				});
+				const sent = built.attachments.length
+					? await this.tasks.sendAttachments(link.t3ThreadId, built.prompt, built.attachments)
+					: await this.tasks.send(link.t3ThreadId, built.prompt);
+				this.store.setLastForwarded(channel, threadTs, ts);
 				await this.acknowledge(channel, threadTs, ts);
-				this.waiter.watch({ taskId: linked, channel, threadTs, runId: sent.runId, message: { channel, ts } });
+				this.waiter.watch({ taskId: link.t3ThreadId, channel, threadTs, runId: sent.runId, message: { channel, ts } });
 			} else {
+				// A first mention inside an existing Slack thread brings the thread so far along.
+				const insideThread = Boolean(event.thread_ts) && event.thread_ts !== ts;
+				const built = await this.inbound.build({ ...inbound, ...(insideThread ? { context: { kind: "thread" } } : {}) });
 				const started = await this.tasks.start({
 					project,
-					message,
+					message: built.prompt,
+					title: request.split("\n")[0]?.trim().slice(0, 80) || "Slack request",
 					clientRequestId: `slack-${channel}-${ts}`,
+					...(built.attachments.length ? { attachments: built.attachments } : {}),
 				});
-				this.linkThread(channel, threadTs, started.taskId, this.config.threadMode);
+				this.linkThread(channel, threadTs, started.taskId, trigger.dm ? "all" : this.config.threadMode);
+				this.store.setLastForwarded(channel, threadTs, ts);
 				const link = started.link ?? (await this.tasks.thread(started.taskId).catch(() => undefined))?.link;
 				await this.post(channel, threadTs, `Started ${threadLabel(started.taskId, started.title, link)}. I will post the answer here.`);
 				await this.react(channel, ts, REACTIONS.working);
@@ -215,9 +291,13 @@ export class SlackBridge {
 	}
 
 	/** Runs a bridge command. Nothing here reaches T3 as a prompt. */
-	private async command(command: Command, channel: string, threadTs: string): Promise<void> {
+	private async command(command: Command, channel: string, threadTs: string, dm = false): Promise<void> {
 		if (command.kind === "help") {
 			await this.post(channel, threadTs, HELP_TEXT);
+			return;
+		}
+		if (dm && (command.kind === "unwatch" || (command.kind === "watch" && !command.threadId))) {
+			await this.post(channel, threadTs, "In a direct message every reply in the thread goes to T3, so watch and unwatch do not apply.");
 			return;
 		}
 		if (command.kind === "watch" && command.threadId) {

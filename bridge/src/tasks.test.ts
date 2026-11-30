@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import type { Config } from "./config.ts";
 import type { T3Client } from "./t3-client.ts";
 import { lastAssistantItem, lastAssistantText, Tasks } from "./tasks.ts";
@@ -35,6 +35,19 @@ describe("lastAssistantItem", () => {
 	});
 });
 
+/** Stands in for T3's signed upload route: 204 for `tok.sig`, 404 for any other token, like an invalid signature. */
+const uploads: { path: string; length: string | null; type: string | null; bytes: number[]; auth: string | null }[] = [];
+const t3Http = Bun.serve({
+	port: 0,
+	async fetch(request) {
+		const path = new URL(request.url).pathname;
+		const bytes = [...new Uint8Array(await request.arrayBuffer())];
+		uploads.push({ path, length: request.headers.get("content-length"), type: request.headers.get("content-type"), bytes, auth: request.headers.get("authorization") });
+		return new Response(null, { status: path.endsWith("/tok.sig") ? 204 : 404 });
+	},
+});
+afterAll(() => t3Http.stop(true));
+
 describe("Tasks", () => {
 	function tasksWith(answer: (name: string, args: Record<string, unknown>) => unknown) {
 		const calls: { name: string; args: Record<string, unknown> }[] = [];
@@ -44,7 +57,7 @@ describe("Tasks", () => {
 				return answer(name, args);
 			},
 		} as unknown as T3Client;
-		return { calls, tasks: new Tasks(t3, { waitTimeoutMs: 60_000 } as Config) };
+		return { calls, tasks: new Tasks(t3, { waitTimeoutMs: 60_000, t3McpUrl: `http://127.0.0.1:${t3Http.port}/mcp` } as Config) };
 	}
 
 	test("send returns the run id and delivery", async () => {
@@ -76,6 +89,45 @@ describe("Tasks", () => {
 		const { tasks, calls } = tasksWith(() => ({ thread: { threadId: "t", title: "Fix", status: "idle", link: "https://t3/t" } }));
 		expect(await tasks.thread("t")).toMatchObject({ threadId: "t", title: "Fix", status: "idle", link: "https://t3/t" });
 		expect(calls).toHaveLength(1);
+	});
+
+	test("uploadAttachment prepares an upload, POSTs the exact bytes to the relative URL, and returns the attachment", async () => {
+		const { tasks, calls } = tasksWith((name, args) => {
+			if (name !== "t3_attachment_prepare_upload") throw new Error(name);
+			const upload = args.upload as { sizeBytes: number };
+			return { attachmentId: `pending-${upload.sizeBytes}`, relativeUrl: "/api/attachments/upload/tok.sig", expiresAt: 1, uploadUrl: "https://elsewhere.invalid/x" };
+		});
+		const png = await tasks.uploadAttachment({ name: "shot.png", mimeType: "image/png", bytes: new Uint8Array([1, 2, 3]) });
+		expect(png).toEqual({ type: "image", id: "pending-3", name: "shot.png", mimeType: "image/png", sizeBytes: 3 });
+		expect(calls[0]?.args).toEqual({ upload: { type: "image", name: "shot.png", mimeType: "image/png", sizeBytes: 3 } });
+		expect(uploads.at(-1)).toEqual({ path: "/api/attachments/upload/tok.sig", length: "3", type: "image/png", bytes: [1, 2, 3], auth: null });
+		const pdf = await tasks.uploadAttachment({ name: "spec.pdf", mimeType: "application/pdf", bytes: new Uint8Array([9, 9]) });
+		expect(pdf.type).toBe("file");
+		const svg = await tasks.uploadAttachment({ name: "logo.svg", mimeType: "image/svg+xml", bytes: new Uint8Array([7]) });
+		expect(svg.type).toBe("file");
+	});
+
+	test("uploadAttachment fails when T3 refuses the bytes", async () => {
+		const { tasks } = tasksWith(() => ({ attachmentId: "pending-x", relativeUrl: "/api/attachments/upload/bad", expiresAt: 1 }));
+		await expect(tasks.uploadAttachment({ name: "a.bin", mimeType: "", bytes: new Uint8Array([1]) })).rejects.toThrow("HTTP 404");
+	});
+
+	test("start passes attachments to t3_thread_launch; sendAttachments uses t3_thread_send_attachments", async () => {
+		const attachment = { type: "file" as const, id: "pending-1", name: "a.zip", mimeType: "application/zip", sizeBytes: 4 };
+		const { tasks, calls } = tasksWith((name) => {
+			if (name === "t3_project_list") return { projects: [{ id: "p1", title: "web" }] };
+			if (name === "t3_thread_launch") return { threadId: "t", runId: "r1" };
+			return { threadId: "t", runId: "r2", status: "queued", messageId: "m" };
+		});
+		await tasks.start({ project: "web", message: "hi", title: "Hi", attachments: [attachment] });
+		expect(calls.find((c) => c.name === "t3_thread_launch")?.args).toMatchObject({ title: "Hi", message: "hi", attachments: [attachment] });
+		expect(await tasks.sendAttachments("t", "see file", [attachment])).toMatchObject({ runId: "r2", status: "queued" });
+		expect(calls.at(-1)).toEqual({ name: "t3_thread_send_attachments", args: { threadId: "t", message: "see file", attachments: [attachment] } });
+	});
+
+	test("with no project and no DEFAULT_PROJECT the error lists the known projects", async () => {
+		const { tasks } = tasksWith(() => ({ projects: [{ id: "p1", title: "web" }, { id: "p2", title: "api" }] }));
+		await expect(tasks.resolveProject(undefined)).rejects.toThrow("Known: web, api");
 	});
 
 	test("interrupt stops the thread like its Stop button", async () => {

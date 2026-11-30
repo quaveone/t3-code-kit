@@ -4,7 +4,15 @@
  * Each distinct failure is logged once, without message bodies or tokens.
  */
 
+import type { SlackMessage } from "./slack-content.ts";
+
 export type SlackResult = { ok: boolean; error?: string };
+
+/** `users.info`'s user, reduced to the fields the bridge reads. */
+export type SlackUser = { id?: string; name?: string; real_name?: string; profile?: { display_name?: string; real_name?: string } };
+
+/** A downloaded Slack file, or why it could not be downloaded. */
+export type SlackDownload = { ok: true; bytes: Uint8Array<ArrayBuffer>; contentType: string } | { ok: false; error: string };
 
 /** Errors that mean the app lacks a permission or access, so the caller falls back to older behaviour. */
 const PERMISSION_ERRORS = new Set([
@@ -64,20 +72,107 @@ export class SlackApi {
 		return result.error === "no_reaction" ? { ok: true } : result;
 	}
 
+	/**
+	 * `conversations.replies`: one page of a thread, oldest first (the parent message comes first). Needs the
+	 * channel's history scope (`channels:history`, `groups:history`, `im:history`).
+	 */
+	conversationsReplies(input: {
+		channel: string;
+		ts: string;
+		cursor?: string;
+		oldest?: string;
+		latest?: string;
+		limit?: number;
+	}): Promise<SlackResult & { messages?: SlackMessage[]; has_more?: boolean; response_metadata?: { next_cursor?: string } }> {
+		return this.call(
+			"conversations.replies",
+			{
+				channel: input.channel,
+				ts: input.ts,
+				limit: input.limit ?? 200,
+				...(input.cursor ? { cursor: input.cursor } : {}),
+				...(input.oldest ? { oldest: input.oldest } : {}),
+				...(input.latest ? { latest: input.latest } : {}),
+			},
+			[],
+			"form",
+		);
+	}
+
+	/** `users.info`. Needs `users:read`. */
+	usersInfo(user: string): Promise<SlackResult & { user?: SlackUser }> {
+		return this.call("users.info", { user }, [], "form");
+	}
+
+	/** `chat.getPermalink`: the message's web link. Needs no extra scope beyond reading the channel. */
+	getPermalink(channel: string, ts: string): Promise<SlackResult & { permalink?: string }> {
+		return this.call("chat.getPermalink", { channel, message_ts: ts }, [], "form");
+	}
+
+	/**
+	 * Downloads a file's `url_private_download` with the bot token (`files:read`). The token is sent only to Slack's
+	 * own hosts (or the configured API host, for tests). Without `files:read` Slack answers 200 with an HTML sign-in
+	 * page, so a body that is HTML when the file is not, or whose size differs from Slack's, counts as refused.
+	 */
+	async downloadFile(
+		url: string,
+		expected: { sizeBytes?: number; mimeType?: string; maxBytes: number },
+	): Promise<SlackDownload> {
+		if (!this.mayReceiveToken(url)) return this.downloadFailed("not a Slack file URL");
+		let response: Response;
+		try {
+			response = await fetch(url, { headers: { Authorization: `Bearer ${this.botToken}` }, redirect: "follow" });
+		} catch {
+			return this.downloadFailed("download failed");
+		}
+		if (!response.ok) return this.downloadFailed(`download failed (HTTP ${response.status})`);
+		const contentType = (response.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+		const length = Number(response.headers.get("content-length") ?? Number.NaN);
+		if (Number.isFinite(length) && length > expected.maxBytes) return this.downloadFailed("file too big");
+		const bytes = new Uint8Array(await response.arrayBuffer().catch(() => new ArrayBuffer(0)));
+		const expectsHtml = (expected.mimeType ?? "").toLowerCase().startsWith("text/html");
+		const sizeMismatch = expected.sizeBytes !== undefined && bytes.byteLength !== expected.sizeBytes;
+		if ((contentType === "text/html" && !expectsHtml) || sizeMismatch) {
+			return this.downloadFailed("Slack refused the download (is the files:read scope granted?)");
+		}
+		if (bytes.byteLength > expected.maxBytes) return this.downloadFailed("file too big");
+		return { ok: true, bytes, contentType };
+	}
+
+	private mayReceiveToken(url: string): boolean {
+		try {
+			const parsed = new URL(url);
+			if (parsed.origin === new URL(this.apiUrl).origin) return true;
+			const host = parsed.hostname.toLowerCase();
+			return parsed.protocol === "https:" && (host === "slack.com" || host.endsWith(".slack.com"));
+		} catch {
+			return false;
+		}
+	}
+
+	private downloadFailed(error: string): SlackDownload {
+		this.logOnce("files.download", error);
+		return { ok: false, error };
+	}
+
 	private async call<T extends object>(
 		method: string,
 		body: Record<string, unknown>,
 		quietErrors: string[] = [],
+		encoding: "json" | "form" = "json",
 	): Promise<SlackResult & T> {
 		let result: SlackResult & T;
 		try {
+			// Read methods (conversations.replies, users.info, chat.getPermalink) do not accept JSON bodies.
+			const form = new URLSearchParams();
+			if (encoding === "form") for (const [key, value] of Object.entries(body)) form.set(key, String(value));
 			const response = await fetch(`${this.apiUrl}/${method}`, {
 				method: "POST",
 				headers: {
 					Authorization: `Bearer ${this.botToken}`,
-					"Content-Type": "application/json; charset=utf-8",
+					"Content-Type": encoding === "json" ? "application/json; charset=utf-8" : "application/x-www-form-urlencoded",
 				},
-				body: JSON.stringify(body),
+				body: encoding === "json" ? JSON.stringify(body) : form.toString(),
 			});
 			result = (await response.json()) as SlackResult & T;
 		} catch {
