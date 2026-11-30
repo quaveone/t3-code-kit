@@ -2,11 +2,13 @@
  * T3's pending questions in Slack. When a run stops to ask the person something, each pending request is posted in
  * the Slack thread once: single-choice questions as Block Kit buttons, anything else (multi-select, free text) as
  * text with a T3 link. A click by an allowed user is sent to T3 with `t3_pending_request respond`, the message is
- * updated to show who chose what, and the waiter follows the run again so its next answer is posted.
+ * updated to show who chose what, and once T3 took the answer the waiter follows the thread again so its next answer
+ * is posted.
  */
 
+import { defuseBroadcasts } from "./format.ts";
 import type { SlackApi } from "./slack-api.ts";
-import type { PendingQuestion, QuestionRow, QuestionSelection, QuestionState, Store } from "./store.ts";
+import type { PendingQuestion, QuestionRow, QuestionSelection, QuestionState, Store, ThreadMode } from "./store.ts";
 import type { Tasks } from "./tasks.ts";
 
 /** Prefix of every answer button's `action_id`; the rest is `<question index>:<option index>`. */
@@ -30,8 +32,11 @@ export interface QuestionsHost {
 	allowedUsers: ReadonlySet<string>;
 	/** Posts as the bot (recorded like every bridge post); returns the ts, or undefined when Slack refused it. */
 	post(channel: string, threadTs: string, text: string, blocks?: unknown[]): Promise<string | undefined>;
-	/** Follows a T3 run again after its question was answered. */
+	/** Follows a T3 thread again after its question was answered (without `runId`: its newest run). */
 	watch(input: { taskId: string; channel: string; threadTs: string; runId?: string }): void;
+	/** How often, and for how long at most, to check that T3 took an answer before following the thread again. */
+	answerPollMs?: number;
+	answerPollMaxMs?: number;
 }
 
 /** A Slack `block_actions` interaction payload, reduced to the fields the bridge reads. */
@@ -150,14 +155,15 @@ export function questionBlocks(
 		blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `${footer}${where}` }] });
 	}
 	const first = input.questions[0];
-	return { text: cut(`T3 asks: ${first?.question ?? "a question"}`, SECTION_CHARS), blocks };
+	return { text: cut(defuseBroadcasts(`T3 asks: ${first?.question ?? "a question"}`), SECTION_CHARS), blocks };
 }
 
 /**
  * A request that cannot be buttons (multi-select, free text, too many options) as one text message: each question
- * with its options, then where to answer.
+ * with its options, then where to answer. In a thread in `mentions` mode a plain reply is not forwarded, so the last
+ * line asks for a mention there.
  */
-export function questionText(questions: PendingQuestion[], link: string | undefined, taskId: string): string {
+export function questionText(questions: PendingQuestion[], link: string | undefined, taskId: string, mode: ThreadMode = "all"): string {
 	const parts = questions.map((question) => {
 		const lines = [`*T3 asks: ${escapeMrkdwn(question.header?.trim() || "a question")}*`, escapeMrkdwn(question.question)];
 		if (question.options.length > 0) {
@@ -171,8 +177,12 @@ export function questionText(questions: PendingQuestion[], link: string | undefi
 		return lines.join("\n");
 	});
 	const where = link ? `<${link}|in T3>` : `in T3 (thread \`${taskId}\`)`;
-	parts.push(`_Answer ${where}, or reply in this thread and I will pass your reply to T3._`);
-	return cut(parts.join("\n\n"), 3_900);
+	parts.push(
+		mode === "mentions"
+			? `_Answer ${where}, or mention me in this thread with your answer._`
+			: `_Answer ${where}, or reply in this thread and I will pass your reply to T3._`,
+	);
+	return cut(defuseBroadcasts(parts.join("\n\n")), 3_900);
 }
 
 export class SlackQuestions {
@@ -211,8 +221,9 @@ export class SlackQuestions {
 						if (ts) state = "open";
 					}
 				}
-				// Text when the question cannot be buttons, or when Slack refused the blocks.
-				ts ??= await this.host.post(input.channel, input.threadTs, questionText(questions, input.link, input.taskId));
+				// Text when the question cannot be buttons, or when Slack refused the blocks. A DM thread forwards every reply.
+				const mode = input.channel.startsWith("D") ? "all" : (store.slackThread(input.channel, input.threadTs)?.mode ?? "all");
+				ts ??= await this.host.post(input.channel, input.threadTs, questionText(questions, input.link, input.taskId, mode));
 				if (!ts) {
 					store.dropQuestion(id);
 					continue;
@@ -225,6 +236,24 @@ export class SlackQuestions {
 			}
 		}
 		return posted;
+	}
+
+	/** True when the T3 thread has a pending question that was never claimed for Slack. */
+	async hasUnposted(taskId: string): Promise<boolean> {
+		const requestIds = await this.host.tasks.pendingRequests(taskId);
+		return requestIds.some((requestId) => !this.host.store.hasQuestion(taskId, requestId));
+	}
+
+	/**
+	 * Called at boot, where the waits are resumed: drops questions a stopped process left `posting` and reopens those
+	 * it left `answering`, showing their buttons again so a click can answer them.
+	 */
+	recover(): number {
+		const reopened = this.host.store.recoverQuestions();
+		for (const row of reopened) {
+			void this.render(row).catch((error) => console.error("showing a reopened question failed", error instanceof Error ? error.message : error));
+		}
+		return reopened.length;
 	}
 
 	/** Handles a click on an answer button. Runs after the interaction was acknowledged. */
@@ -281,7 +310,26 @@ export class SlackQuestions {
 		}
 		store.moveQuestion(row.id, "answering", "answered");
 		await this.render({ ...row, selections, state: "answered" });
-		this.host.watch({ taskId: row.t3ThreadId, channel: row.channel, threadTs: row.threadTs, runId: row.runId || undefined });
+		// Following the old run at once can find it still `waiting` with the answer already posted, and T3 may go on in
+		// a new run; so wait until T3 no longer lists the request, then follow the thread's newest run.
+		await this.untilTaken(row.t3ThreadId, row.requestId);
+		this.host.watch({ taskId: row.t3ThreadId, channel: row.channel, threadTs: row.threadTs });
+	}
+
+	/** Polls T3's pending requests until `requestId` is gone, every 500 ms for at most 15 s. A failed check stops early. */
+	private async untilTaken(taskId: string, requestId: string): Promise<void> {
+		const interval = this.host.answerPollMs ?? 500;
+		const deadline = Date.now() + (this.host.answerPollMaxMs ?? 15_000);
+		while (true) {
+			try {
+				if (!(await this.host.tasks.pendingRequests(taskId)).includes(requestId)) return;
+			} catch (error) {
+				console.error(`checking that T3 thread ${taskId} took an answer failed`, error instanceof Error ? error.message : error);
+				return;
+			}
+			if (Date.now() + interval > deadline) return;
+			await Bun.sleep(interval);
+		}
 	}
 
 	/** Updates a question message to show its current state. */

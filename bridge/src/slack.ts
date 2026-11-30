@@ -93,12 +93,14 @@ export class SlackBridge {
 	private authInfo: Promise<{ user_id?: string; bot_id?: string; url?: string }> | undefined;
 	/** Set after reactions.add fails for a missing scope, so status falls back to text without retrying each time. */
 	private reactionsUnavailable = false;
+	/** Set once DMs were ignored for an unknown own user id, so that is logged once. */
+	private dmsIgnoredLogged = false;
 
 	constructor(
 		private config: SlackConfig,
 		private store: Store,
 		private tasks: Tasks,
-		options: Partial<WaiterOptions> = {},
+		options: Partial<WaiterOptions> & { answerPollMs?: number; answerPollMaxMs?: number } = {},
 	) {
 		this.api = new SlackApi(config.apiUrl, config.botToken);
 		this.inbound = new SlackInbound(this.api, tasks, { contextMessages: config.contextMessages });
@@ -109,7 +111,10 @@ export class SlackBridge {
 			allowedUsers: config.allowedUsers,
 			post: (channel, threadTs, text, blocks) => this.post(channel, threadTs, text, blocks),
 			watch: (input) => this.waiter.watch(input),
+			...(options.answerPollMs !== undefined ? { answerPollMs: options.answerPollMs } : {}),
+			...(options.answerPollMaxMs !== undefined ? { answerPollMaxMs: options.answerPollMaxMs } : {}),
 		});
+		const { answerPollMs: _poll, answerPollMaxMs: _pollMax, ...waiterOptions } = options;
 		this.waiter = new Waiter(
 			store,
 			tasks,
@@ -117,13 +122,19 @@ export class SlackBridge {
 				post: (channel, threadTs, text) => this.post(channel, threadTs, text),
 				finish: (message, ok) => this.finish(message, ok),
 				questions: (input) => this.questions.postPending(input),
+				hasUnpostedQuestions: (taskId) => this.questions.hasUnposted(taskId),
 			},
-			{ waitTimeoutMs: 2 * 60 * 60 * 1000, ...options },
+			{ waitTimeoutMs: 2 * 60 * 60 * 1000, ...waiterOptions },
 		);
 	}
 
-	/** Resumes the answer waits a previous bridge process left in SQLite. Call once at boot. */
+	/**
+	 * Resumes the answer waits a previous bridge process left in SQLite, and frees the T3 questions it left half posted
+	 * or half answered. Call once at boot.
+	 */
 	resumeWaits(): number {
+		const reopened = this.questions.recover();
+		if (reopened > 0) console.log(`reopened ${reopened} Slack question(s) left answering`);
 		return this.waiter.resume();
 	}
 
@@ -233,6 +244,8 @@ export class SlackBridge {
 			await this.onReaction(event);
 			return;
 		}
+		// A message the bridge posted itself is never a request, whatever auth.test said about its own ids.
+		if (event.channel && event.ts && this.store.threadOfBotPost(event.channel, event.ts)) return;
 		if (await this.isWatchAlert(event)) {
 			await this.run(event, {
 				commands: false,
@@ -251,8 +264,15 @@ export class SlackBridge {
 		// user and edits, joins and other subtypes are skipped. SLACK_ALLOWED_USERS still gates requests.
 		if ((event.subtype && !PLAIN_SUBTYPES.has(event.subtype)) || !event.user || !event.channel || !event.ts) return;
 		const ownUserId = await this.ownUserId();
-		if (event.user === ownUserId) return;
+		if (ownUserId && event.user === ownUserId) return;
 		if (isDirectMessage(event)) {
+			// Without its own user id the bridge cannot tell its DM posts from the person's, and answering its own
+			// refusal would loop, so DMs wait until auth.test works.
+			if (!ownUserId) {
+				if (!this.dmsIgnoredLogged) console.error("ignoring Slack direct messages: auth.test did not return the bot's user id");
+				this.dmsIgnoredLogged = true;
+				return;
+			}
 			await this.onDirectMessage(event);
 			return;
 		}
@@ -549,15 +569,21 @@ export class SlackBridge {
 	/**
 	 * Posts as the bot for `POST /v1/slack/posts` (already validated against SLACK_POST_CHANNELS) and, with `taskId`,
 	 * links the post's Slack thread to that T3 thread so replies reach it. Returns the first message's ts and link.
+	 * A Slack thread already linked to another T3 thread is refused before any Slack call, so the agent token cannot
+	 * take over a person's thread; one already linked to the same T3 thread keeps its link, mode and catch-up point.
 	 */
 	async postOutbound(post: OutboundPost): Promise<{ channel: string; ts: string; permalink: string | null }> {
+		const existing = post.taskId && post.threadTs ? this.store.slackThread(post.channel, post.threadTs) : undefined;
+		if (existing && existing.t3ThreadId !== post.taskId) {
+			throw new OutboundError(409, "This Slack thread is already linked to another T3 thread.");
+		}
 		const [first, ...rest] = outboundParts(post.text);
 		const result = await this.send(post.channel, post.threadTs, first as string);
 		if (!result.ok || !result.ts) throw new OutboundError(502, `Slack refused the post: ${result.error ?? "unknown error"}.`);
 		const threadTs = post.threadTs ?? result.ts;
 		let last = result.ts;
 		for (const part of rest) last = (await this.post(post.channel, threadTs, part)) ?? last;
-		if (post.taskId) {
+		if (post.taskId && !existing) {
 			this.linkThread(post.channel, threadTs, post.taskId, post.mode ?? this.config.threadMode);
 			// Catch-up starts after the bridge's own post, so a later mention does not send the report back to T3.
 			this.store.setLastForwarded(post.channel, threadTs, last);

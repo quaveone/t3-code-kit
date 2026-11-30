@@ -1,7 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import type { SlackConfig } from "./config.ts";
 import { deliver, type FakePost, fakeSlack, interactionRequest, makeBridge, settle, until } from "./fake-slack.ts";
 import { answersFor, buttonable, NOT_ALLOWED_TO_ANSWER, parseButtonValue, questionBlocks, questionText } from "./slack-questions.ts";
-import type { PendingQuestion } from "./store.ts";
+import { type PendingQuestion, Store } from "./store.ts";
+import type { WaitResult } from "./tasks.ts";
 
 // T3's pending questions as Slack buttons: posted once when a run ends waiting, answered by a click from an allowed
 // user, the message updated, and the waiter following the run again.
@@ -40,8 +42,8 @@ function click(post: FakePost, label: string, user = "U1") {
 }
 
 /** Starts a T3 thread whose first run ends waiting on `questions`, and returns the posted question message. */
-async function askedBridge(channel: string, questions: PendingQuestion[] = [envQuestion]) {
-	const made = makeBridge(slack);
+async function askedBridge(channel: string, questions: PendingQuestion[] = [envQuestion], config: Partial<SlackConfig> = {}) {
+	const made = makeBridge(slack, config);
 	made.state.results.set("run-1", { status: "waiting", reply: "I need one answer first.", itemId: "item-ask" });
 	made.state.pending.set("thr:1", new Map([["req-1", questions]]));
 	await deliver(made.bridge, { type: "app_mention", user: "U1", text: "<@UBOT> [web] deploy it", channel, ts: "1.0" });
@@ -176,6 +178,96 @@ describe("questions as buttons", () => {
 		);
 	});
 
+	test("in a thread in mentions mode, a text question asks for a mention", async () => {
+		const multi: PendingQuestion = { id: "areas", question: "Which areas?", multiSelect: true, options: [{ label: "API" }] };
+		const { question } = await askedBridge("CQ9", [multi], { threadMode: "mentions" });
+		expect(question?.text.split("\n\n").at(-1)).toBe(
+			"_Answer <https://t3.example/threads/env/thr%3A1|in T3>, or mention me in this thread with your answer._",
+		);
+	});
+
+	test("after a click, an answer is posted even when T3 is slow to leave waiting", async () => {
+		const { bridge, state, tasks, question } = await askedBridge("CQ10");
+		const fake = tasks as unknown as Record<string, unknown>;
+		// T3 takes the answer but keeps listing the request, and the run `waiting`, for a few checks.
+		fake.respondPendingRequest = async (taskId: string, requestId: string, answers: Record<string, unknown>) => {
+			state.responses.push({ taskId, requestId, answers });
+		};
+		let checks = 0;
+		fake.pendingRequests = async (taskId: string) => {
+			if (state.responses.length > 0 && ++checks >= 3) {
+				state.pending.get(taskId)?.delete("req-1");
+				state.results.set("run-1", { status: "completed", reply: "Deployed to staging.", itemId: "item-done" });
+			}
+			return [...(state.pending.get(taskId)?.keys() ?? [])];
+		};
+		await bridge.handleInteraction(click(question as FakePost, "Staging"));
+		await until(() => slack.postsIn("CQ10").some((post) => post.text.includes("Deployed to staging.")));
+		await settle(bridge);
+		expect(slack.postsIn("CQ10").filter((post) => post.text.includes("Deployed to staging."))).toHaveLength(1);
+		expect(slack.postsIn("CQ10").filter((post) => post.text.startsWith("*waiting*"))).toHaveLength(1);
+	});
+
+	test("after a click, an answer from a new run is posted", async () => {
+		const { bridge, state, tasks, question } = await askedBridge("CQ11");
+		const fake = tasks as unknown as Record<string, unknown>;
+		// T3 goes on in a new run; the run that asked stays `waiting` with the already-posted message.
+		fake.respondPendingRequest = async (taskId: string, requestId: string, answers: Record<string, unknown>) => {
+			state.responses.push({ taskId, requestId, answers });
+			state.pending.get(taskId)?.delete(requestId);
+			state.latestRun.set(taskId, "run-9");
+			state.results.set("run-9", { status: "completed", reply: "Continued in a new run.", itemId: "item-new" });
+		};
+		await bridge.handleInteraction(click(question as FakePost, "Production"));
+		await until(() => slack.postsIn("CQ11").some((post) => post.text.includes("Continued in a new run.")));
+		await settle(bridge);
+		expect(slack.postsIn("CQ11").at(-1)?.text).toBe("*completed* · https://t3.example/threads/env/thr%3A1\nContinued in a new run.");
+	});
+
+	test("a run that settles waiting with nothing new is not an answer: no post, no ✅, and the wait goes on", async () => {
+		const { bridge, state, tasks } = await askedBridge("CQ12");
+		const fake = tasks as unknown as Record<string, unknown>;
+		const original = fake.waitForResult as (taskId: string, options: { runId?: string }) => Promise<WaitResult>;
+		let calls = 0;
+		// The follow-up's run first reports `waiting` with the message already posted, then the real answer.
+		fake.waitForResult = async (taskId: string, options: { runId?: string } = {}) => {
+			if (options.runId !== "run-2") return original(taskId, options);
+			calls++;
+			return calls === 1
+				? { status: "waiting", reply: "I need one answer first.", itemId: "item-ask", runId: "run-2", timedOut: false }
+				: { status: "completed", reply: "Done after the note.", itemId: "item-note", runId: "run-2", timedOut: false };
+		};
+		await deliver(bridge, { type: "message", user: "U1", text: "a note", channel: "CQ12", ts: "1.1", thread_ts: "1.0" });
+		await settle(bridge);
+		expect(calls).toBe(2);
+		const texts = slack.postsIn("CQ12").map((post) => post.text);
+		expect(texts.filter((text) => text.startsWith("*waiting*"))).toHaveLength(1);
+		expect(texts.at(-1)).toBe("*completed*\nDone after the note.");
+		expect(slack.called("reactions.add").filter((body) => body.channel === "CQ12" && body.timestamp === "1.1").map((body) => body.name)).toEqual([
+			"eyes",
+			"white_check_mark",
+		]);
+		expect(state.calls.filter((call) => call === "pending:list:thr:1").length).toBeGreaterThan(1);
+	});
+
+	test("at boot a question left posting is freed and one left answering is reopened with its buttons", async () => {
+		const store = new Store(":memory:");
+		const stuckPosting = store.claimQuestion({ t3ThreadId: "thr:7", requestId: "req-a", channel: "CQ13", threadTs: "1.0", runId: "run-1" });
+		const answering = store.claimQuestion({ t3ThreadId: "thr:7", requestId: "req-b", channel: "CQ13", threadTs: "1.0", runId: "run-1" }) as number;
+		store.setQuestionPosted(answering, "500.9999", [envQuestion], "open");
+		store.setQuestionSelections(answering, { 0: { option: 0, user: "U1" } });
+		expect(store.moveQuestion(answering, "open", "answering")).toBe(true);
+		const { bridge } = makeBridge(slack, {}, store);
+		bridge.resumeWaits();
+		expect(stuckPosting).toBeDefined();
+		expect(store.hasQuestion("thr:7", "req-a")).toBe(false);
+		expect(store.question(answering)).toMatchObject({ state: "open", selections: {} });
+		await until(() => slack.called("chat.update").some((body) => body.channel === "CQ13"));
+		const update = slack.called("chat.update").find((body) => body.channel === "CQ13") as { ts: string; blocks: unknown[] };
+		expect(update.ts).toBe("500.9999");
+		expect(textOf(update.blocks)).toContain('"type":"actions"');
+	});
+
 	test("an unsigned interaction is refused", async () => {
 		const { bridge } = makeBridge(slack);
 		const response = await bridge.handleInteraction(interactionRequest({ type: "block_actions" }, "wrong"));
@@ -206,6 +298,11 @@ describe("question rendering", () => {
 		expect(button.value).not.toContain("x:y:z");
 		expect(parseButtonValue("nonsense")).toBeUndefined();
 		expect(parseButtonValue('{"r":-1,"q":0,"o":0}')).toBeUndefined();
+	});
+
+	test("a question's notification text cannot ping a channel", () => {
+		const view = questionBlocks({ id: 1, questions: [{ id: "a", question: "Tell <!here> and <!subteam^S1>?", options: [{ label: "Yes" }] }], selections: {}, state: "open" });
+		expect(view.text).toBe("T3 asks: Tell @here and @group?");
 	});
 
 	test("question text escapes Slack markup from T3", () => {

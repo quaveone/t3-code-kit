@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { splitForSlack, toSlackMrkdwn } from "./format.ts";
+import { defuseBroadcasts, splitForSlack, toSlackMrkdwn } from "./format.ts";
+
+/** Three backticks inside code as the bridge emits them: a zero-width space between each, so Slack keeps one block. */
+const ZW_FENCE = "`​`​`";
 
 describe("toSlackMrkdwn: emphasis", () => {
 	test("bold, italic and strike", () => {
@@ -116,11 +119,60 @@ describe("toSlackMrkdwn: code", () => {
 	});
 	test("tilde fences, longer fences and unterminated fences", () => {
 		expect(toSlackMrkdwn("~~~python\nx = 1 < 2\n~~~")).toBe("```\nx = 1 &lt; 2\n```");
-		expect(toSlackMrkdwn("````md\n```\ninner\n```\n````")).toBe("```\n```\ninner\n```\n```");
+		expect(toSlackMrkdwn("````md\n```\ninner\n```\n````")).toBe(`\`\`\`\n${ZW_FENCE}\ninner\n${ZW_FENCE}\n\`\`\``);
 		expect(toSlackMrkdwn("```\nopen forever **x**")).toBe("```\nopen forever **x**\n```");
+	});
+	test("a fence-looking line inside a ~~~ or longer fence is code and cannot end Slack's block", () => {
+		expect(toSlackMrkdwn("~~~\n```\ncode\n```\n~~~\nafter **bold**")).toBe(`\`\`\`\n${ZW_FENCE}\ncode\n${ZW_FENCE}\n\`\`\`\nafter *bold*`);
+		expect(toSlackMrkdwn("````md\n```js\nx\n```\n````\nafter")).toBe(`\`\`\`\n${ZW_FENCE}js\nx\n${ZW_FENCE}\n\`\`\`\nafter`);
+		// A shorter fence of the same character does not close a longer one; a tilde line does not close backticks.
+		expect(toSlackMrkdwn("````\n~~~\n```\n````")).toBe(`\`\`\`\n~~~\n${ZW_FENCE}\n\`\`\``);
+		// Three backticks anywhere in the code are defused, since Slack ends a block on them mid-line too.
+		expect(toSlackMrkdwn("~~~\nsay ```hi```\n~~~")).toBe(`\`\`\`\nsay ${ZW_FENCE}hi${ZW_FENCE}\n\`\`\``);
+	});
+	test("splitForSlack counts one block for a fence with nested fence lines", () => {
+		const body = Array.from({ length: 200 }, (_, i) => (i % 50 === 0 ? "```" : `line ${i} ${"x".repeat(20)}`)).join("\n");
+		const { parts } = splitForSlack(toSlackMrkdwn(`intro\n\n~~~\n${body}\n~~~\nend`), { maxChars: 1500 });
+		expect(parts.length).toBeGreaterThan(1);
+		for (const part of parts) expect((part.match(/^```/gm) ?? []).length % 2).toBe(0);
+		expect(parts.at(-1)?.endsWith("```\nend")).toBe(true);
+	});
+	test("a fence indented four or more spaces (inside a list item) is code", () => {
+		expect(toSlackMrkdwn("- item\n    ```\n    *x*\n    ```")).toBe("• item\n```\n*x*\n```");
+		expect(toSlackMrkdwn("1. step\n\n      ```sh\n      echo **hi**\n        nested\n      ```\nafter")).toBe(
+			"1. step\n\n```\necho **hi**\n  nested\n```\nafter",
+		);
+	});
+	test("an indented code block without a fence passes through as before", () => {
+		expect(toSlackMrkdwn("text\n\n    a = *b* < c\n    d")).toBe("text\n\n    a = _b_ &lt; c\n    d");
 	});
 	test("keeps indentation and blank lines inside code", () => {
 		expect(toSlackMrkdwn("```\nif x:\n\n\n    y()\n```")).toBe("```\nif x:\n\n    y()\n```");
+	});
+});
+
+describe("toSlackMrkdwn: link labels", () => {
+	test("Slack tokens in a link label become plain text, never nested tokens", () => {
+		expect(toSlackMrkdwn("[see <@U1>](https://x.com)")).toBe("<https://x.com|see @U1>");
+		expect(toSlackMrkdwn("[ask <@U1|ana> in <#C1|ops>](https://x.com)")).toBe("<https://x.com|ask @ana in #ops>");
+		expect(toSlackMrkdwn("[<!here> now](https://x.com)")).toBe("<https://x.com|@here now>");
+		expect(toSlackMrkdwn("[<https://y.com|docs> page](https://x.com)")).toBe("<https://x.com|docs page>");
+		expect(toSlackMrkdwn("[a\\>b \\| c](https://x.com)")).toBe("<https://x.com|a&gt;b / c>");
+	});
+});
+
+describe("defuseBroadcasts", () => {
+	test("turns channel, here, everyone and user-group tokens into plain text", () => {
+		expect(defuseBroadcasts("<!channel> <!here|here> <!everyone> <!subteam^S123> <!subteam^S9|@devs>")).toBe(
+			"@channel @here @everyone @group @devs",
+		);
+	});
+	test("leaves user mentions, channel links and URLs alone", () => {
+		const text = "<@U1> <#C1|ops> <https://x.com|x> <!date^1700000000^{date}|today>";
+		expect(defuseBroadcasts(text)).toBe(text);
+	});
+	test("toSlackMrkdwn itself still keeps the tokens", () => {
+		expect(toSlackMrkdwn("hey <!channel>")).toBe("hey <!channel>");
 	});
 });
 

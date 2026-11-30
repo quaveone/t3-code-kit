@@ -85,6 +85,43 @@ describe("Tasks", () => {
 		expect(result).toEqual({ status: "completed", reply: "full a", link: "https://t3/x", itemId: "a", runId: "r1", timedOut: false });
 	});
 
+	test("waitForResult pauses, doubling up to 15 s, when T3 keeps answering still running at once", async () => {
+		const calls: string[] = [];
+		let waits = 0;
+		const t3 = {
+			async call(name: string) {
+				calls.push(name);
+				if (name === "t3_thread_wait") return ++waits <= 7 ? { runId: "r1", status: "queued", timedOut: false } : { runId: "r1", status: "completed", timedOut: false };
+				return { items: [], hasMore: false, nextPosition: null };
+			},
+		} as unknown as T3Client;
+		const sleeps: number[] = [];
+		const tasks = new Tasks(t3, { waitTimeoutMs: 60 * 60_000 } as Config, {
+			sleep: async (ms) => {
+				sleeps.push(ms);
+			},
+		});
+		const result = await tasks.waitForResult("t", { runId: "r1" });
+		expect(result).toMatchObject({ status: "completed", timedOut: false });
+		expect(waits).toBe(8);
+		expect(sleeps).toEqual([1_000, 2_000, 4_000, 8_000, 15_000, 15_000, 15_000]);
+	});
+
+	test("waitForResult does not pause after a wait call that really waited", async () => {
+		let waits = 0;
+		const t3 = {
+			async call(name: string) {
+				if (name !== "t3_thread_wait") return { items: [], hasMore: false, nextPosition: null };
+				if (++waits === 1) await Bun.sleep(1_050);
+				return waits <= 1 ? { runId: "r1", status: "running", timedOut: true } : { runId: "r1", status: "completed", timedOut: false };
+			},
+		} as unknown as T3Client;
+		const sleeps: number[] = [];
+		const tasks = new Tasks(t3, { waitTimeoutMs: 60_000 } as Config, { sleep: async (ms) => void sleeps.push(ms) });
+		expect((await tasks.waitForResult("t", { runId: "r1" })).status).toBe("completed");
+		expect(sleeps).toEqual([]);
+	});
+
 	test("thread reads the title, status and link once", async () => {
 		const { tasks, calls } = tasksWith(() => ({ thread: { threadId: "t", title: "Fix", status: "idle", link: "https://t3/t" } }));
 		expect(await tasks.thread("t")).toMatchObject({ threadId: "t", title: "Fix", status: "idle", link: "https://t3/t" });

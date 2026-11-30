@@ -9,7 +9,8 @@ const DEFAULT_MAX_PARTS = 4;
 /** Smallest part size we accept, so a closing fence and a little text always fit. */
 const MIN_MAX_CHARS = 32;
 
-const FENCE_OPEN = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
+/** Any indentation: agents put fenced blocks inside list items, indented four spaces or more. */
+const FENCE_OPEN = /^(\s*)(`{3,}|~{3,})(.*)$/;
 const HORIZONTAL_RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
 const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
 const BULLET = /^(\s*)[-*+][ \t]+(.*)$/;
@@ -24,6 +25,52 @@ const ABSOLUTE_URL = /^(?:https?|mailto|ftp):/i;
 /** Escapes the three characters Slack treats as control characters in message text. */
 function escapeSlack(text: string): string {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * Turns the Slack tokens that notify many people into plain text: `<!channel>`, `<!here>` and `<!everyone>` become
+ * `@channel`, `@here` and `@everyone`, and a user group `<!subteam^S…|@team>` becomes its label (or `@group`). An
+ * answer or report from T3 must not page a whole channel. User mentions, channel links and URLs are left alone.
+ */
+export function defuseBroadcasts(text: string): string {
+	return text
+		.replace(/<!(channel|here|everyone)(?:\|[^<>]*)?>/gi, (_, name: string) => `@${name.toLowerCase()}`)
+		.replace(/<!subteam\^[^<>|\s]*(?:\|([^<>]*))?>/gi, (_, label: string | undefined) => label?.trim() || "@group");
+}
+
+/** A Slack token as the plain text it shows, for places a token cannot go (link labels). */
+function tokenText(token: string): string {
+	const inner = token.slice(1, -1);
+	const bar = inner.indexOf("|");
+	const target = bar === -1 ? inner : inner.slice(0, bar);
+	const label = bar === -1 ? "" : inner.slice(bar + 1).trim();
+	if (target.startsWith("@")) return label ? (label.startsWith("@") ? label : `@${label}`) : target;
+	if (target.startsWith("#")) return label ? (label.startsWith("#") ? label : `#${label}`) : target;
+	if (target.startsWith("!")) {
+		if (label) return label;
+		return target.startsWith("!subteam^") ? "@group" : `@${target.slice(1)}`;
+	}
+	return label || target;
+}
+
+/**
+ * Makes a link label plain: Slack tokens become their text and `<`, `>` and `|` never remain, since a label cannot
+ * hold another token and `|` or `>` would end it early. `text` is already escaped apart from held tokens.
+ */
+function plainLabel(text: string): string {
+	return text
+		.replace(SLACK_TOKEN, (token) => tokenText(token).replace(/</g, "&lt;").replace(/>/g, "&gt;"))
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/\|/g, "/");
+}
+
+/**
+ * Code block content: Slack ends a code block at any run of three backticks, wherever it is, so such runs inside the
+ * code get a zero-width space between their backticks. The text shows the same and the block stays one block.
+ */
+function defuseFences(code: string): string {
+	return code.replace(/`{3,}/g, (run) => run.split("").join("​"));
 }
 
 /** Placeholder store: converted fragments are swapped out so later passes cannot touch them. */
@@ -141,7 +188,7 @@ function convertInline(text: string, slots: Slots): string {
 			const link = parseLink(out, isImage ? i + 1 : i);
 			if (link) {
 				// Held fragments in the label are already escaped; escape only the raw text around them.
-				const label = slots.restore(escapeSlack(stripEmphasis(link.label)));
+				const label = plainLabel(slots.restore(escapeSlack(stripEmphasis(link.label))));
 				const url = slots.restore(link.url).replace(/^<(.*)>$/, "$1");
 				const shown = label.trim() ? label : escapeSlack(url);
 				linked += slots.hold(ABSOLUTE_URL.test(url) ? slackLink(url, shown) : shown);
@@ -280,15 +327,19 @@ export function toSlackMrkdwn(markdown: string): string {
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i] ?? "";
 		const fence = line.match(FENCE_OPEN);
-		if (fence && !(fence[1]?.startsWith("`") && fence[2]?.includes("`"))) {
-			const marker = fence[1] ?? "```";
-			const closing = new RegExp(`^\\s{0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}\\s*$`);
+		if (fence && !(fence[2]?.startsWith("`") && fence[3]?.includes("`"))) {
+			// Only a fence of the same character, at least as long, closes the block; any other fence-looking line is
+			// code. The opening fence's indentation is removed from the code lines, as Markdown does.
+			const indent = (fence[1] ?? "").length;
+			const marker = fence[2] ?? "```";
+			const closing = new RegExp(`^[ \\t]{0,${indent + 3}}${marker[0] === "`" ? "`" : "~"}{${marker.length},}\\s*$`);
 			out.push("```");
 			i++;
 			for (; i < lines.length; i++) {
 				const code = lines[i] ?? "";
 				if (closing.test(code)) break;
-				out.push(escapeSlack(code));
+				const leading = code.match(/^[ \t]*/)?.[0].length ?? 0;
+				out.push(defuseFences(escapeSlack(code.slice(Math.min(indent, leading)))));
 			}
 			out.push("```");
 			continue;

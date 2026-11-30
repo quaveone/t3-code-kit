@@ -90,6 +90,8 @@ export function fakeTasks() {
 		/** When set, `respondPendingRequest` throws this. */
 		respondError: undefined as Error | undefined,
 		threads: new Map<string, ThreadSummary>(),
+		/** The newest run of each T3 thread: what a wait without a run id follows, as in T3. */
+		latestRun: new Map<string, string>(),
 		listError: undefined as Error | undefined,
 		startError: undefined as Error | undefined,
 	};
@@ -100,17 +102,23 @@ export function fakeTasks() {
 			calls.push(`start:${request.project ?? "default"}:${taskId}`);
 			prompts.push(request.message);
 			state.threads.set(taskId, { threadId: taskId, title: request.title ?? "T", status: "running", link: `https://t3.example/threads/env/${encodeURIComponent(taskId)}` });
-			return { taskId, projectId: "p1", title: request.title ?? "T", link: state.threads.get(taskId)?.link, runId: `run-${++runs}`, raw: {} };
+			const runId = `run-${++runs}`;
+			state.latestRun.set(taskId, runId);
+			return { taskId, projectId: "p1", title: request.title ?? "T", link: state.threads.get(taskId)?.link, runId, raw: {} };
 		},
 		async send(taskId: string, message: string) {
 			calls.push(`send:${taskId}`);
 			prompts.push(message);
-			return { runId: `run-${++runs}`, delivery: "started", raw: {} };
+			const runId = `run-${++runs}`;
+			state.latestRun.set(taskId, runId);
+			return { runId, delivery: "started", raw: {} };
 		},
 		async sendAttachments(taskId: string, message: string) {
 			calls.push(`send:${taskId}`);
 			prompts.push(message);
-			return { runId: `run-${++runs}`, raw: {} };
+			const runId = `run-${++runs}`;
+			state.latestRun.set(taskId, runId);
+			return { runId, raw: {} };
 		},
 		async thread(taskId: string) {
 			calls.push(`thread:${taskId}`);
@@ -128,14 +136,15 @@ export function fakeTasks() {
 		},
 		async waitForResult(taskId: string, options: { runId?: string } = {}): Promise<WaitResult> {
 			calls.push(`wait:${taskId}:${options.runId ?? ""}`);
+			const runId = options.runId ?? state.latestRun.get(taskId);
 			return {
 				status: "completed",
-				reply: `answer ${options.runId}`,
-				itemId: `item-${options.runId}`,
-				runId: options.runId,
+				reply: `answer ${runId}`,
+				itemId: `item-${runId}`,
+				runId,
 				link: state.threads.get(taskId)?.link,
 				timedOut: false,
-				...state.results.get(options.runId ?? ""),
+				...state.results.get(runId ?? ""),
 			};
 		},
 		async pendingRequests(taskId: string) {
@@ -151,6 +160,11 @@ export function fakeTasks() {
 			if (state.respondError) throw state.respondError;
 			state.responses.push({ taskId, requestId, answers });
 			state.pending.get(taskId)?.delete(requestId);
+			// Like T3, an answered question lets the run go on: a run still `waiting` completes with a new answer.
+			const runId = state.latestRun.get(taskId) ?? "";
+			if (state.results.get(runId)?.status === "waiting") {
+				state.results.set(runId, { status: "completed", reply: `answered ${requestId}`, itemId: `item-answered-${requestId}` });
+			}
 		},
 	};
 	return { state, tasks: tasks as unknown as Tasks };
@@ -175,7 +189,13 @@ export function makeBridge(slack: FakeSlack, config: Partial<SlackConfig> = {}, 
 		alertDedupeHours: 24,
 		...config,
 	};
-	const bridge = new SlackBridge(slackConfig, store, fake.tasks, { waitTimeoutMs: 60_000, retryDelayMs: 1, maxFailures: 2 });
+	const bridge = new SlackBridge(slackConfig, store, fake.tasks, {
+		waitTimeoutMs: 60_000,
+		retryDelayMs: 1,
+		maxFailures: 2,
+		answerPollMs: 5,
+		answerPollMaxMs: 1_000,
+	});
 	return { bridge, store, config: slackConfig, ...fake };
 }
 

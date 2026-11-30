@@ -5,7 +5,7 @@
  * answer, never posted raw.
  */
 
-import { splitForSlack, toSlackMrkdwn } from "./format.ts";
+import { defuseBroadcasts, splitForSlack, toSlackMrkdwn } from "./format.ts";
 import type { ThreadMode } from "./store.ts";
 
 /** An outbound request the route refused; `status` is the HTTP status to answer with. */
@@ -64,11 +64,11 @@ export function parseOutbound(body: unknown, allowedChannels: ReadonlySet<string
 }
 
 /**
- * The messages one outbound text becomes: GitHub Markdown converted to Slack mrkdwn, `@channel`-style broadcasts
- * defused (an agent should not page a whole channel), split into at most eight parts; a cut text says so.
+ * The messages one outbound text becomes: GitHub Markdown converted to Slack mrkdwn, `@channel`-style broadcasts and
+ * user-group mentions defused (an agent should not page a whole channel), split into at most eight parts; a cut text says so.
  */
 export function outboundParts(text: string): string[] {
-	const converted = toSlackMrkdwn(text).replace(/<!(channel|here|everyone)(?:\|[^>]*)?>/g, "@$1");
+	const converted = defuseBroadcasts(toSlackMrkdwn(text));
 	const { parts, truncated } = splitForSlack(converted, { maxChars: PART_CHARS, maxParts: MAX_PARTS });
 	if (parts.length === 0) parts.push("(empty)");
 	if (truncated) parts[parts.length - 1] += "\n_… cut here: the text was too long for Slack._";

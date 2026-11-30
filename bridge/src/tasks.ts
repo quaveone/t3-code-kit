@@ -65,12 +65,23 @@ export type ThreadSummary = {
 	pendingRequestCount?: number;
 };
 
+/** A `t3_thread_wait` that came back still running sooner than this did not really wait. */
+const QUICK_WAIT_MS = 1_000;
+/** Pauses after such quick returns start here and double up to this. */
+const QUICK_WAIT_MAX_DELAY_MS = 15_000;
+
 /** Task operations shared by the REST API and Slack. A task is a T3 thread. */
 export class Tasks {
+	private sleep: (ms: number) => Promise<unknown>;
+
 	constructor(
 		private t3: T3Client,
 		private config: Config,
-	) {}
+		/** `sleep` is injectable so tests do not wait for real. */
+		options: { sleep?: (ms: number) => Promise<unknown> } = {},
+	) {
+		this.sleep = options.sleep ?? ((ms) => Bun.sleep(ms));
+	}
 
 	async projects(): Promise<Project[]> {
 		const result = (await this.t3.call("t3_project_list", { limit: 100 })) as {
@@ -329,8 +340,10 @@ export class Tasks {
 		const deadline = Date.now() + (options.timeoutMs ?? this.config.waitTimeoutMs);
 		let last: unknown;
 		let timedOut = true;
+		let delayMs = QUICK_WAIT_MS;
 		while (Date.now() < deadline) {
 			const sliceMs = Math.max(1, Math.min(10 * 60 * 1000, deadline - Date.now()));
+			const startedAt = Date.now();
 			last = await this.t3.call(
 				"t3_thread_wait",
 				{ threadId: taskId, timeoutMs: sliceMs, ...(options.runId ? { runId: options.runId } : {}) },
@@ -340,6 +353,16 @@ export class Tasks {
 				timedOut = false;
 				break;
 			}
+			// A wait that returns "still running" at once (for example a queued run held after `stop`) would make this a
+			// tight loop against T3, so pause before asking again, longer each time; a call that really waited resets it.
+			if (Date.now() - startedAt >= QUICK_WAIT_MS) {
+				delayMs = QUICK_WAIT_MS;
+				continue;
+			}
+			const left = deadline - Date.now();
+			if (left <= 0) break;
+			await this.sleep(Math.min(delayMs, left));
+			delayMs = Math.min(delayMs * 2, QUICK_WAIT_MAX_DELAY_MS);
 		}
 		const runId = stringField(last, "runId") ?? options.runId;
 		const read = await this.read(taskId, 12, (item) => item.type === "assistant_message");

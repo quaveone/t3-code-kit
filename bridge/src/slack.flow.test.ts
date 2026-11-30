@@ -12,12 +12,14 @@ const posts: Post[] = [];
 const reactions: Reaction[] = [];
 /** When set, reactions.add and reactions.remove fail with this error (for example `missing_scope`). */
 let reactionError: string | undefined;
+/** When true, auth.test fails, so the bridge does not know its own user id. */
+let authFails = false;
 let nextTs = 0;
 const slackApi = Bun.serve({
 	port: 0,
 	async fetch(request) {
 		const path = new URL(request.url).pathname;
-		if (path === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
+		if (path === "/auth.test") return Response.json(authFails ? { ok: false, error: "invalid_auth" } : { ok: true, user_id: "UBOT" });
 		// Write methods send JSON; read methods (users.info, chat.getPermalink, ...) send a form.
 		const body = (
 			request.headers.get("content-type")?.startsWith("application/json")
@@ -555,6 +557,88 @@ describe("answer waits", () => {
 		expect(reactionsOn("CA6", "1.0")).toEqual(["add:eyes", "remove:eyes", "add:x"]);
 	});
 
+	test("two Slack threads linked to one T3 thread each get their own run's answer", async () => {
+		const { bridge, state } = makeBridge();
+		let release = () => {};
+		state.gates.set("run-1", { result: {}, release: new Promise<void>((resolve) => (release = resolve)) });
+		// S1 starts run-1, which is held.
+		await deliver(bridge, { type: "app_mention", user: "U1", text: "<@UBOT> fix it", channel: "CB1", ts: "1.0" });
+		await until(() => state.calls.includes("wait:thread-1:run-1"));
+		// S2 is linked to the same T3 thread and queues run-2 while run-1 is still going.
+		await deliver(bridge, { type: "app_mention", user: "U1", text: "<@UBOT> watch thread-1", channel: "CB1", ts: "2.0" });
+		await until(() => postsIn("CB1").some((p) => p.text.startsWith("Linked this Slack thread")));
+		state.nextSend = { runId: "run-2", delivery: "queued" };
+		await deliver(bridge, { type: "message", user: "U1", text: "and this", channel: "CB1", ts: "2.1", thread_ts: "2.0" });
+		await until(() => state.calls.includes("send:thread-1:and this"));
+		release();
+		await settle(bridge);
+		const answers = postsIn("CB1")
+			.filter((p) => p.text.startsWith("*completed*"))
+			.map((p) => [p.thread_ts, p.text]);
+		expect(answers).toEqual([
+			["1.0", "*completed*\nanswer for thread-1 run-1"],
+			["2.0", "*completed*\nanswer for thread-1 run-2"],
+		]);
+	});
+
+	test("an answer cannot ping a whole channel or a user group", async () => {
+		const { bridge, state } = makeBridge();
+		state.gates.set("run-1", { result: { reply: "Done <!channel>, <!here|here> <!everyone> <!subteam^S1|@devs> <!subteam^S2>; ask <@U2> in <#C9|ops>" } });
+		await deliver(bridge, { type: "app_mention", user: "U1", text: "<@UBOT> fix it", channel: "CB2", ts: "1.0" });
+		await settle(bridge);
+		expect(postsIn("CB2").at(-1)?.text).toBe("*completed*\nDone @channel, @here @everyone @devs @group; ask <@U2> in <#C9|ops>");
+	});
+
+	test("a timed-out wait marks every forwarded message ❌, not only the current run's", async () => {
+		const { bridge, state } = makeBridge({ waitTimeoutMs: 80 });
+		state.gates.set("run-1", { result: { timedOut: true } });
+		await deliver(bridge, { type: "app_mention", user: "U1", text: "<@UBOT> fix it", channel: "CB3", ts: "1.0" });
+		await until(() => state.calls.includes("wait:thread-1:run-1"));
+		state.nextSend = { runId: "run-2", delivery: "queued" };
+		await deliver(bridge, { type: "message", user: "U1", text: "more", channel: "CB3", ts: "1.1", thread_ts: "1.0" });
+		await settle(bridge);
+		expect(postsIn("CB3").filter((p) => p.text.startsWith("No answer after"))).toHaveLength(1);
+		expect(reactionsOn("CB3", "1.0")).toEqual(["add:eyes", "remove:eyes", "add:x"]);
+		expect(reactionsOn("CB3", "1.1")).toEqual(["add:eyes", "remove:eyes", "add:x"]);
+	});
+
+	test("giving up marks every forwarded message ❌, including later runs'", async () => {
+		const { bridge, state } = makeBridge();
+		let release = () => {};
+		state.gates.set("run-1", { result: {}, release: new Promise<void>((resolve) => (release = resolve)) });
+		await deliver(bridge, { type: "app_mention", user: "U1", text: "<@UBOT> fix it", channel: "CB4", ts: "1.0" });
+		await until(() => state.calls.includes("wait:thread-1:run-1"));
+		state.nextSend = { runId: "run-2", delivery: "queued" };
+		await deliver(bridge, { type: "message", user: "U1", text: "second", channel: "CB4", ts: "1.1", thread_ts: "1.0" });
+		await until(() => state.calls.includes("send:thread-1:second"));
+		state.nextSend = { runId: "run-3", delivery: "queued" };
+		await deliver(bridge, { type: "message", user: "U1", text: "third", channel: "CB4", ts: "1.2", thread_ts: "1.0" });
+		await until(() => state.calls.includes("send:thread-1:third"));
+		state.waitError = new Error("T3 down");
+		release();
+		await settle(bridge);
+		expect(reactionsOn("CB4", "1.0")).toEqual(["add:eyes", "remove:eyes", "add:white_check_mark"]);
+		expect(reactionsOn("CB4", "1.1")).toEqual(["add:eyes", "remove:eyes", "add:x"]);
+		expect(reactionsOn("CB4", "1.2")).toEqual(["add:eyes", "remove:eyes", "add:x"]);
+		expect(postsIn("CB4").at(-1)?.text).toBe("The bridge could not reach T3. Check its logs.");
+	});
+
+	test("a wait dropped as expired at boot marks its messages ❌", async () => {
+		const store = new Store(":memory:");
+		store.upsertWait({ t3ThreadId: "gone", channel: "CB5", threadTs: "1.0", deadline: Date.now() - 1 });
+		store.addWaitRun("gone", "run-1");
+		store.addWaitRun("gone", "run-2");
+		store.addWaitMessage("gone", { channel: "CB5", ts: "1.0", runId: "run-1" });
+		store.addWaitMessage("gone", { channel: "CB5", ts: "1.1", runId: "run-2" });
+		const { bridge } = makeBridge({ store });
+		expect(bridge.resumeWaits()).toBe(0);
+		await settle(bridge);
+		expect(reactionsOn("CB5", "1.0")).toEqual(["remove:eyes", "add:x"]);
+		expect(reactionsOn("CB5", "1.1")).toEqual(["remove:eyes", "add:x"]);
+		expect(store.takeAllWaitMessages("gone")).toEqual([]);
+		expect(postsIn("CB5")).toEqual([]);
+	});
+
 	test("a restarted bridge resumes stored waits and drops expired ones", async () => {
 		const store = new Store(":memory:");
 		store.linkSlackThread("CA7", "1.0", "thread-1");
@@ -569,5 +653,35 @@ describe("answer waits", () => {
 		expect(postsIn("CA7").map((p) => p.text)).toEqual(["*completed*\nanswer for thread-1 run-9"]);
 		expect(reactionsOn("CA7", "1.0")).toEqual(["remove:eyes", "add:white_check_mark"]);
 		expect(store.waits()).toEqual([]);
+	});
+});
+
+describe("own posts", () => {
+	test("without its own user id the bridge ignores DMs instead of answering its own refusal", async () => {
+		const { bridge, state } = makeBridge();
+		authFails = true;
+		try {
+			// The bridge's own DM post arrives as a message from a user it does not know is itself.
+			await deliver(bridge, { type: "message", channel_type: "im", user: "UBOT", text: "You are not allowed to use this bridge.", channel: "DLOOP", ts: "1.0" });
+			await deliver(bridge, { type: "message", channel_type: "im", user: "U1", text: "do it", channel: "DLOOP", ts: "1.1" });
+			await settle(bridge);
+		} finally {
+			authFails = false;
+		}
+		expect(postsIn("DLOOP")).toEqual([]);
+		expect(state.calls).toEqual([]);
+	});
+
+	test("an event for a message the bridge posted is never handled", async () => {
+		const { bridge, state } = makeBridge();
+		await deliver(bridge, { type: "app_mention", user: "U1", text: "<@UBOT> fix it", channel: "COWN", ts: "1.0" });
+		await settle(bridge);
+		const own = postsIn("COWN")[0] as Post;
+		const before = posts.length;
+		// An event whose channel and ts are a recorded bridge post, even one claiming another author, is skipped.
+		await deliver(bridge, { type: "app_mention", user: "U1", text: "<@UBOT> again", channel: "COWN", ts: own.ts, thread_ts: "1.0" });
+		await settle(bridge);
+		expect(posts.length).toBe(before);
+		expect(state.calls.filter((c) => c.startsWith("send:"))).toEqual([]);
 	});
 });

@@ -66,6 +66,19 @@ export function neutraliseTags(text: string): string {
 	return text.replace(/<(\/?)(slack_)/gi, "‹$1$2");
 }
 
+/** Most characters of a name (user, bot, file) shown outside a labelled block. */
+const NAME_MAX_CHARS = 120;
+
+/**
+ * A Slack-controlled name (a bot's or user's display name, a file name) made safe to show outside a labelled block:
+ * one short line with no control characters or line breaks and no block tags, so it cannot start a line of its own
+ * that poses as instructions.
+ */
+export function singleLine(value: string): string {
+	const line = neutraliseTags(value.replace(/[\p{Cc}\u2028\u2029]+/gu, " ")).replace(/\s+/g, " ").trim();
+	return line.length <= NAME_MAX_CHARS ? line : `${line.slice(0, NAME_MAX_CHARS - 1)}…`;
+}
+
 function cut(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, max)}… (cut)`;
 }
@@ -81,15 +94,17 @@ export function slackTime(ts: string | undefined): string {
 export function authorOf(message: SlackMessage, names: ReadonlyMap<string, string>): string {
 	if (message.user) {
 		const name = names.get(message.user);
-		return name && name !== message.user ? `${name} (${message.user})` : message.user;
+		const shown = name ? singleLine(name) : "";
+		return shown && shown !== message.user ? `${shown} (${message.user})` : message.user;
 	}
-	const bot = message.bot_profile?.name ?? message.username;
+	const bot = singleLine(message.bot_profile?.name ?? message.username ?? "");
 	if (bot) return message.bot_id ? `${bot} (bot ${message.bot_id})` : bot;
 	return message.bot_id ? `bot ${message.bot_id}` : "unknown author";
 }
 
+/** A file's name for the prompt, as one safe short line. */
 export function fileLabel(file: SlackFile): string {
-	return file.name?.trim() || file.title?.trim() || file.id || "unnamed file";
+	return singleLine(file.name ?? "") || singleLine(file.title ?? "") || singleLine(file.id ?? "") || "unnamed file";
 }
 
 /**
@@ -243,9 +258,9 @@ export function buildPrompt(parts: PromptParts): string {
 		);
 	}
 	const notes: string[] = [];
-	if (parts.attached?.length) notes.push(`Attached files: ${parts.attached.join(", ")}`);
+	if (parts.attached?.length) notes.push(`Attached files: ${parts.attached.map(singleLine).join(", ")}`);
 	if (parts.notAttached?.length) {
-		notes.push(`Not attached: ${parts.notAttached.map((file) => `${file.name} (${file.reason})`).join("; ")}`);
+		notes.push(`Not attached: ${parts.notAttached.map((file) => `${singleLine(file.name)} (${singleLine(file.reason)})`).join("; ")}`);
 	}
 	if (notes.length > 0) sections.push(notes.join("\n"));
 	return sections.join("\n\n");

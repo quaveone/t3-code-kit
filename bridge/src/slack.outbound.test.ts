@@ -176,6 +176,48 @@ describe("POST /v1/slack/posts", () => {
 		expect(slack.posts.find((p) => p.ts === ts)?.thread_ts).toBe("1234.5678");
 		expect(store.slackThread("CPOST", "1234.5678")).toEqual({ t3ThreadId: "thr:x", mode: "mentions", lastTs: ts });
 	});
+
+	test("a Slack thread linked to another T3 thread is refused with 409 before any Slack call", async () => {
+		const { call, store } = setup();
+		store.linkSlackThread("CPOST", "2000.0001", "thr:human", "all");
+		store.setLastForwarded("CPOST", "2000.0001", "2000.0005");
+		const before = slack.calls.length;
+		const response = await call("POST", "/v1/slack/posts", AGENT_TOKEN, {
+			channel: "CPOST",
+			text: "Taking over",
+			taskId: "thr:agent",
+			threadTs: "2000.0001",
+			mode: "mentions",
+		});
+		expect(response.status).toBe(409);
+		expect(await response.json()).toEqual({ error: "This Slack thread is already linked to another T3 thread." });
+		expect(slack.calls.length).toBe(before);
+		expect(store.slackThread("CPOST", "2000.0001")).toEqual({ t3ThreadId: "thr:human", mode: "all", lastTs: "2000.0005" });
+	});
+
+	test("a post in a thread already linked to the same T3 thread keeps its mode and catch-up point", async () => {
+		const { call, store } = setup();
+		store.linkSlackThread("CPOST", "3000.0001", "thr:same", "mentions");
+		store.setLastForwarded("CPOST", "3000.0001", "3000.0005");
+		const response = await call("POST", "/v1/slack/posts", AGENT_TOKEN, {
+			channel: "CPOST",
+			text: "Progress update",
+			taskId: "thr:same",
+			threadTs: "3000.0001",
+			mode: "all",
+		});
+		expect(response.status).toBe(200);
+		const { ts } = (await response.json()) as { ts: string };
+		expect(slack.posts.find((p) => p.ts === ts)).toMatchObject({ thread_ts: "3000.0001", text: "Progress update" });
+		expect(store.slackThread("CPOST", "3000.0001")).toEqual({ t3ThreadId: "thr:same", mode: "mentions", lastTs: "3000.0005" });
+	});
+
+	test("a post in a thread with no link links it as before", async () => {
+		const { call, store } = setup();
+		const response = await call("POST", "/v1/slack/posts", AGENT_TOKEN, { channel: "CPOST", text: "Hi", taskId: "thr:new", threadTs: "4000.0001" });
+		const { ts } = (await response.json()) as { ts: string };
+		expect(store.slackThread("CPOST", "4000.0001")).toEqual({ t3ThreadId: "thr:new", mode: "all", lastTs: ts });
+	});
 });
 
 describe("outbound helpers", () => {
@@ -191,5 +233,6 @@ describe("outbound helpers", () => {
 
 	test("outboundParts converts Markdown and defuses broadcasts", () => {
 		expect(outboundParts("**hi** <!here|here> [docs](https://x.example)")).toEqual(["*hi* @here <https://x.example|docs>"]);
+		expect(outboundParts("<!subteam^S1|@devs> <!subteam^S2> <!everyone> <@U1>")).toEqual(["@devs @group @everyone <@U1>"]);
 	});
 });

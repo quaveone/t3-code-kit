@@ -12,8 +12,11 @@ export type SlackThreadLink = { t3ThreadId: string; mode: ThreadMode; lastTs?: s
 /** A durable wait: the bridge posts this T3 thread's answers in this Slack thread until its runs settle. */
 export type WaitRow = { t3ThreadId: string; channel: string; threadTs: string; deadline: number };
 
-/** A run the waiter still has to see settle. `runId` is "" when T3 did not say which run it was. */
-export type WaitRun = { seq: number; t3ThreadId: string; runId: string };
+/**
+ * A run the waiter still has to see settle. `runId` is "" when T3 did not say which run it was. `target` is the Slack
+ * thread its answer goes to; missing on rows stored before runs had one.
+ */
+export type WaitRun = { seq: number; t3ThreadId: string; runId: string; target?: { channel: string; threadTs: string } };
 
 /** A Slack message that was forwarded to a run and wears the 👀 reaction until that run's answer is posted. */
 export type WaitMessage = { channel: string; ts: string; runId: string };
@@ -125,6 +128,10 @@ export class Store {
 				UNIQUE (t3_thread_id, run_id)
 			)`,
 		);
+		// The Slack thread a run's answer goes to: the one that started the run. Two Slack threads can be linked to one
+		// T3 thread, so the wait row (which follows whichever spoke last) is only the fallback for older rows.
+		this.addColumn("slack_wait_runs", "channel", "TEXT");
+		this.addColumn("slack_wait_runs", "thread_ts", "TEXT");
 		this.db.exec(
 			`CREATE TABLE IF NOT EXISTS slack_wait_messages (
 				channel TEXT NOT NULL,
@@ -305,17 +312,28 @@ export class Store {
 		this.db.query("DELETE FROM slack_wait_messages WHERE t3_thread_id = ?").run(t3ThreadId);
 	}
 
-	/** Adds a run to wait for; a run already known (a steered message) is not added twice. */
-	addWaitRun(t3ThreadId: string, runId: string): void {
-		this.db.query("INSERT OR IGNORE INTO slack_wait_runs (t3_thread_id, run_id) VALUES (?, ?)").run(t3ThreadId, runId);
+	/**
+	 * Adds a run to wait for, with the Slack thread its answer goes to. A run already known (a steered message) is not
+	 * added twice and keeps the target of the message that registered it first.
+	 */
+	addWaitRun(t3ThreadId: string, runId: string, target?: { channel: string; threadTs: string }): void {
+		this.db
+			.query("INSERT OR IGNORE INTO slack_wait_runs (t3_thread_id, run_id, channel, thread_ts) VALUES (?, ?, ?, ?)")
+			.run(t3ThreadId, runId, target?.channel ?? null, target?.threadTs ?? null);
 	}
 
 	/** The oldest run of a wait that has not settled yet. */
 	nextWaitRun(t3ThreadId: string): WaitRun | undefined {
 		const row = this.db
-			.query("SELECT seq, run_id FROM slack_wait_runs WHERE t3_thread_id = ? ORDER BY seq LIMIT 1")
-			.get(t3ThreadId) as { seq: number; run_id: string } | null;
-		return row ? { seq: row.seq, t3ThreadId, runId: row.run_id } : undefined;
+			.query("SELECT seq, run_id, channel, thread_ts FROM slack_wait_runs WHERE t3_thread_id = ? ORDER BY seq LIMIT 1")
+			.get(t3ThreadId) as { seq: number; run_id: string; channel: string | null; thread_ts: string | null } | null;
+		if (!row) return undefined;
+		return {
+			seq: row.seq,
+			t3ThreadId,
+			runId: row.run_id,
+			...(row.channel && row.thread_ts ? { target: { channel: row.channel, threadTs: row.thread_ts } } : {}),
+		};
 	}
 
 	hasWaitRunAfter(t3ThreadId: string, seq: number): boolean {
@@ -338,6 +356,15 @@ export class Store {
 			.query("SELECT channel, ts, run_id FROM slack_wait_messages WHERE t3_thread_id = ? AND run_id = ?")
 			.all(t3ThreadId, runId) as { channel: string; ts: string; run_id: string }[];
 		this.db.query("DELETE FROM slack_wait_messages WHERE t3_thread_id = ? AND run_id = ?").run(t3ThreadId, runId);
+		return rows.map((row) => ({ channel: row.channel, ts: row.ts, runId: row.run_id }));
+	}
+
+	/** Removes and returns every message still waiting on any run of a T3 thread, for a wait that ends unanswered. */
+	takeAllWaitMessages(t3ThreadId: string): WaitMessage[] {
+		const rows = this.db
+			.query("SELECT channel, ts, run_id FROM slack_wait_messages WHERE t3_thread_id = ?")
+			.all(t3ThreadId) as { channel: string; ts: string; run_id: string }[];
+		this.db.query("DELETE FROM slack_wait_messages WHERE t3_thread_id = ?").run(t3ThreadId);
 		return rows.map((row) => ({ channel: row.channel, ts: row.ts, runId: row.run_id }));
 	}
 
@@ -412,6 +439,23 @@ export class Store {
 
 	setQuestionSelections(id: number, selections: Record<string, QuestionSelection>): void {
 		this.db.query("UPDATE slack_questions SET selections = ? WHERE id = ?").run(JSON.stringify(selections), id);
+	}
+
+	/** True when this T3 request was already claimed for Slack (posted, or being posted). */
+	hasQuestion(t3ThreadId: string, requestId: string): boolean {
+		return Boolean(this.db.query("SELECT 1 FROM slack_questions WHERE t3_thread_id = ? AND request_id = ?").get(t3ThreadId, requestId));
+	}
+
+	/**
+	 * Called at boot. A question left `posting` by a stopped process was never posted and would block it forever, so its
+	 * claim is dropped; one left `answering` goes back to `open` with no picks, so a click can answer it again. Returns
+	 * the reopened questions, whose Slack messages should show their buttons again.
+	 */
+	recoverQuestions(): QuestionRow[] {
+		this.db.query("DELETE FROM slack_questions WHERE state = 'posting'").run();
+		const rows = this.db.query("SELECT id FROM slack_questions WHERE state = 'answering'").all() as { id: number }[];
+		this.db.query("UPDATE slack_questions SET state = 'open', selections = '{}' WHERE state = 'answering'").run();
+		return rows.map((row) => this.question(row.id)).filter((row): row is QuestionRow => Boolean(row));
 	}
 
 	/** Moves a question to `to` only from `from`. Returns false when another click got there first. */

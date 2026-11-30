@@ -91,6 +91,30 @@ describe("Store", () => {
 		expect(store.takeWaitMessages("t", "r2")).toEqual([]);
 	});
 
+	test("an old database gains per-run answer targets; the first registration of a run keeps its target", () => {
+		const path = join(dir, "before-run-targets.sqlite");
+		const old = new Database(path, { create: true });
+		old.exec(
+			`CREATE TABLE slack_wait_runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, t3_thread_id TEXT NOT NULL, run_id TEXT NOT NULL,
+			UNIQUE (t3_thread_id, run_id))`,
+		);
+		old.query("INSERT INTO slack_wait_runs (t3_thread_id, run_id) VALUES ('t', 'r0')").run();
+		old.close();
+		const store = new Store(path);
+		expect(store.nextWaitRun("t")).toEqual({ seq: 1, t3ThreadId: "t", runId: "r0" });
+		store.addWaitRun("t", "r1", { channel: "C1", threadTs: "1.0" });
+		store.addWaitRun("t", "r1", { channel: "C2", threadTs: "2.0" });
+		store.doneWaitRun(1);
+		expect(new Store(path).nextWaitRun("t")).toMatchObject({ runId: "r1", target: { channel: "C1", threadTs: "1.0" } });
+		store.addWaitMessage("t", { channel: "C1", ts: "1.1", runId: "r1" });
+		store.addWaitMessage("t", { channel: "C2", ts: "2.1", runId: "r2" });
+		expect(store.takeAllWaitMessages("t")).toEqual([
+			{ channel: "C1", ts: "1.1", runId: "r1" },
+			{ channel: "C2", ts: "2.1", runId: "r2" },
+		]);
+		expect(store.takeAllWaitMessages("t")).toEqual([]);
+	});
+
 	test("remembers the last posted assistant item", () => {
 		const store = new Store(":memory:");
 		expect(store.lastPostedItem("t")).toBeUndefined();
