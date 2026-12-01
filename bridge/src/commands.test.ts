@@ -70,4 +70,13 @@ describe("threadIdFromRef", () => {
 		expect(threadIdFromRef("https://")).toBeUndefined();
 		expect(threadIdFromRef("https://host/threads/e/%E0%A4%A")).toBeUndefined();
 	});
+
+	test("a command sent through another Slack app keeps working despite the app's footer", () => {
+		expect(parseCommand("<@UBOT> unwatch\n*Sent using* <@UCLAUDE>")).toEqual({ kind: "unwatch" });
+		expect(parseCommand("<@UBOT> stop watching this thread, please *Sent using* <@UCLAUDE>")).toEqual({ kind: "unwatch" });
+		expect(parseCommand("<@UBOT> status\n*Sent using* <@UCLAUDE>")).toEqual({ kind: "status" });
+		// The footer alone is not a command, and a real request stays a request.
+		expect(parseCommand("<@UBOT> *Sent using* <@UCLAUDE>")).toBeUndefined();
+		expect(parseCommand("<@UBOT> stop the deploy and tell me why\n*Sent using* <@UCLAUDE>")).toBeUndefined();
+	});
 });
