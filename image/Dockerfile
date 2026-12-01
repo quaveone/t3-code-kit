@@ -5,7 +5,7 @@ FROM debian:bookworm-slim
 ARG T3_VERSION=0.1.13
 ARG T3_SHA256_X64=
 ARG T3_SHA256_ARM64=
-ARG CLAUDE_CODE_VERSION=2.1.330
+ARG CLAUDE_CODE_VERSION=2.1.331
 # Toolchain for the agents: Node.js LTS (with npm) and Bun, so they can run the checks of the repositories they fix.
 ARG NODE_VERSION=26.14.0
 ARG BUN_VERSION=1.4.5
