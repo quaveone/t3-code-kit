@@ -5,22 +5,23 @@ import type { T3AuthProvider } from "./t3-auth.ts";
 
 export class T3NotSignedInError extends Error {
 	constructor(readonly authorizationUrl: string | undefined) {
-		super("The bridge is not signed in to T3. Open GET /v1/t3/login to approve it.");
+		super("The bridge is not signed in to T3. Call POST /v1/t3/login and open the returned link to approve it.");
 	}
 }
 
 /** Thin MCP client for T3's public /mcp tools. One connection, reopened on failure. */
 export class T3Client {
 	private client: Client | undefined;
-	private transport: StreamableHTTPClientTransport | undefined;
+	/** The transport of the pending sign-in, kept for its discovered metadata until the callback. */
+	private loginTransport: StreamableHTTPClientTransport | undefined;
 
 	constructor(
 		private mcpUrl: string,
 		private auth: T3AuthProvider,
 	) {}
 
-	private newTransport(): StreamableHTTPClientTransport {
-		return new StreamableHTTPClientTransport(new URL(this.mcpUrl), { authProvider: this.auth });
+	private newTransport(auth: T3AuthProvider = this.auth): StreamableHTTPClientTransport {
+		return new StreamableHTTPClientTransport(new URL(this.mcpUrl), { authProvider: auth });
 	}
 
 	async connect(): Promise<Client> {
@@ -30,33 +31,40 @@ export class T3Client {
 		try {
 			await client.connect(transport);
 		} catch (error) {
-			if (error instanceof UnauthorizedError) {
-				this.transport = transport;
-				throw new T3NotSignedInError(this.auth.pendingAuthorizationUrl?.toString());
-			}
+			if (error instanceof UnauthorizedError) throw new T3NotSignedInError(undefined);
 			throw error;
 		}
 		this.client = client;
-		this.transport = transport;
 		return client;
 	}
 
-	/** Starts (or restarts) the OAuth flow and returns the URL a person opens to approve. */
+	/**
+	 * Starts (or restarts) the OAuth flow and returns the URL a person opens to approve. It runs on its own
+	 * connection with the login view of the auth provider, so the current tokens and connection keep serving
+	 * calls until `finishLogin` stores the new grant. A second call replaces the pending sign-in.
+	 */
 	async startLogin(): Promise<string> {
-		this.auth.invalidateCredentials("tokens");
-		await this.close();
+		const auth = this.auth.forLogin();
+		const transport = this.newTransport(auth);
+		const client = new Client({ name: "t3-bridge", version: "0.1.0" });
 		try {
-			await this.connect();
+			await client.connect(transport);
 		} catch (error) {
-			if (error instanceof T3NotSignedInError && error.authorizationUrl) return error.authorizationUrl;
+			if (error instanceof UnauthorizedError && auth.pendingAuthorizationUrl) {
+				this.loginTransport = transport;
+				return auth.pendingAuthorizationUrl.toString();
+			}
 			throw error;
 		}
+		await client.close().catch(() => undefined);
 		throw new Error("T3 accepted the connection without a sign-in.");
 	}
 
+	/** After a bridge restart there is no transport in memory; the client and verifier are read from the store. */
 	async finishLogin(code: string): Promise<void> {
-		const transport = this.transport ?? this.newTransport();
+		const transport = this.loginTransport ?? this.newTransport(this.auth.forLogin());
 		await transport.finishAuth(code);
+		this.loginTransport = undefined;
 		await this.close();
 		await this.connect();
 	}
@@ -64,7 +72,6 @@ export class T3Client {
 	async close(): Promise<void> {
 		const client = this.client;
 		this.client = undefined;
-		this.transport = undefined;
 		await client?.close().catch(() => undefined);
 	}
 

@@ -12,7 +12,7 @@
 
 | Component | What it is | State |
 | --- | --- | --- |
-| T3 server (`image/`) | Unmodified T3 Code stable release running `t3 serve`, plus Claude Code, `git` and `gh`. | SQLite, worktrees, repositories and Claude settings under `/data`. |
+| T3 server (`image/`) | Unmodified T3 Code stable release running `t3 serve`, plus Claude Code, `git`, `gh` and a toolchain for the agents: Node.js LTS (with `npm`) and Bun. | SQLite, worktrees, repositories and Claude settings under `/data`. |
 | Bridge (`bridge/`) | Small Bun service: REST API and Slack Events API in front of T3's MCP endpoint. Optional. | One SQLite file: the OAuth grant, the Slack-thread-to-T3-thread map with each thread's watch mode, the answers it is waiting for, posted questions and the alert ledger. |
 | T3 apps | Desktop, web and mobile clients from upstream. They pair with the server directly. | None on the server side. |
 

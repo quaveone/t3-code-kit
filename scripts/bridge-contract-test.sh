@@ -33,13 +33,16 @@ code=$(docker exec "$name" as-t3 t3 auth pairing create --ttl 5m --json | jq -r 
 token=$(openssl rand -hex 24)
 (cd bridge && BRIDGE_TOKEN="$token" PORT="$bridge_port" PUBLIC_URL="http://127.0.0.1:${bridge_port}" \
   T3_MCP_URL="http://127.0.0.1:${t3_port}/mcp" STATE_PATH="$work/bridge.sqlite" \
-  bun run src/main.ts >"$work/bridge.log" 2>&1) &
+  exec bun run src/main.ts >"$work/bridge.log" 2>&1) &  # exec: $! is the bridge itself, so cleanup stops it
 bridge_pid=$!
 B="http://127.0.0.1:${bridge_port}"; H="Authorization: Bearer $token"
 for _ in $(seq 1 30); do curl -fsS -o /dev/null "$B/healthz" 2>/dev/null && break; sleep 1; done
 
 # OAuth: the bridge starts the sign-in, the test approves it like the T3 page does, the bridge stores the grant.
 auth_url=$(curl -fsS -X POST "$B/v1/t3/login" -H "$H" | jq -r .authorizationUrl)
+# A call that reaches T3 while the sign-in is pending answers "not signed in" and must not break that sign-in (#7).
+pending=$(curl -sS -o /dev/null -w '%{http_code}' "$B/v1/projects" -H "$H")
+[ "$pending" = 503 ] || fail "call during the pending sign-in returned HTTP $pending, expected 503"
 authorization=$(python3 -c 'import json,sys,urllib.parse as u; print(json.dumps(dict(u.parse_qsl(u.urlsplit(sys.argv[1]).query))))' "$auth_url")
 redirect=$(curl -fsS -X POST "http://127.0.0.1:${t3_port}/oauth/mcp/decision" -H 'Content-Type: application/json' \
   -d "{\"authorization\":${authorization},\"decision\":{\"_tag\":\"pairing-code\",\"access\":\"full-access\",\"code\":\"${code}\"}}" \

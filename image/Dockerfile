@@ -6,13 +6,16 @@ ARG T3_VERSION=0.1.13
 ARG T3_SHA256_X64=
 ARG T3_SHA256_ARM64=
 ARG CLAUDE_CODE_VERSION=2.1.330
+# Toolchain for the agents: Node.js LTS (with npm) and Bun, so they can run the checks of the repositories they fix.
+ARG NODE_VERSION=26.14.0
+ARG BUN_VERSION=1.4.5
 ARG TARGETARCH
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git openssh-client jq sqlite3 procps tini less unzip gnupg \
+      ca-certificates curl git openssh-client jq sqlite3 procps tini less unzip gnupg libatomic1 \
     && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
        -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
@@ -42,6 +45,32 @@ RUN set -eu; \
     rm -rf /tmp/claude-install; \
     claude --version
 
+# Node.js LTS: official build, checked against the release SHASUMS256.txt. Installs node, npm and npx.
+RUN set -eu; \
+    case "${TARGETARCH:-amd64}" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac; \
+    base="https://nodejs.org/dist/v${NODE_VERSION}"; \
+    archive="node-v${NODE_VERSION}-linux-${arch}.tar.gz"; \
+    cd /tmp; \
+    curl -fsSLO "${base}/${archive}"; \
+    curl -fsSL "${base}/SHASUMS256.txt" | grep " ${archive}\$" | sha256sum -c -; \
+    tar -xzf "${archive}" -C /usr/local --strip-components=1 --no-same-owner \
+      --exclude='*/CHANGELOG.md' --exclude='*/LICENSE' --exclude='*/README.md'; \
+    rm -f "${archive}"; \
+    node --version; npm --version
+
+# Bun: official build, checked against the release SHASUMS256.txt. The x64 "baseline" build runs on CPUs without AVX2.
+RUN set -eu; \
+    case "${TARGETARCH:-amd64}" in amd64) target=bun-linux-x64-baseline ;; arm64) target=bun-linux-aarch64 ;; *) echo "unsupported arch" >&2; exit 1 ;; esac; \
+    base="https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}"; \
+    cd /tmp; \
+    curl -fsSLO "${base}/${target}.zip"; \
+    curl -fsSL "${base}/SHASUMS256.txt" | grep " ${target}.zip\$" | sha256sum -c -; \
+    unzip -q "${target}.zip"; \
+    install -m 0755 "${target}/bun" /usr/local/bin/bun; \
+    ln -s bun /usr/local/bin/bunx; \
+    rm -rf "${target}" "${target}.zip"; \
+    bun --version
+
 # Runtime libraries for T3's built-in Chrome (Chrome itself downloads into T3CODE_HOME on first use).
 # The container is the sandbox, so Chrome's own sandbox is turned off (T3CODE_SERVER_BROWSER_SANDBOX=0).
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -57,7 +86,11 @@ COPY entrypoint.sh /usr/local/bin/t3-entrypoint
 COPY as-t3 /usr/local/bin/as-t3
 RUN chmod 0755 /usr/local/bin/t3-entrypoint /usr/local/bin/as-t3
 
+# `npm install -g` and `bun install -g` write to the volume, so the `t3` user can add tools and they survive deploys.
+# Their bin directories come last in PATH, so a tool installed there never replaces one from the image.
 ENV HOME=/data/home \
+    NPM_CONFIG_PREFIX=/data/home/.npm-global \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/data/home/.npm-global/bin:/data/home/.bun/bin \
     T3CODE_HOME=/data/t3 \
     T3_PORT=3773 \
     DISABLE_AUTOUPDATER=1 \
