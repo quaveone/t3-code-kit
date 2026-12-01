@@ -20,3 +20,13 @@ docker exec "$name" grep -qx 'PRETTY_HOSTNAME="t3-smoke"' /etc/machine-info \
   && echo "ok: T3_ENVIRONMENT_LABEL sets the environment name" \
   || { echo "expected /etc/machine-info from T3_ENVIRONMENT_LABEL"; exit 1; }
 docker exec "$name" sh -c 't3 --version && claude --version && gh --version | head -1'
+# The agents' toolchain, as the `t3` user: Node.js with npm, and Bun; global installs go to the volume.
+docker exec "$name" as-t3 sh -c 'node --version && npm --version && bun --version' \
+  && echo "ok: node, npm and bun run as the t3 user" \
+  || { echo "expected node, npm and bun in the image"; exit 1; }
+docker exec "$name" as-t3 sh -c 'node -e "process.exit(1 + 1 === 2 ? 0 : 1)" && bun -e "process.exit(1 + 1 === 2 ? 0 : 1)"' \
+  && echo "ok: node and bun execute code" \
+  || { echo "node or bun could not run a script"; exit 1; }
+[ "$(docker exec "$name" as-t3 npm config get prefix)" = "/data/home/.npm-global" ] \
+  && echo "ok: npm global installs go to the volume" \
+  || { echo "expected npm prefix /data/home/.npm-global"; exit 1; }

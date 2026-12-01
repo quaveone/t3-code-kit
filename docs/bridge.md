@@ -75,7 +75,9 @@ curl -H "Authorization: Bearer $BRIDGE_TOKEN" https://<bridge-host>/v1/t3/status
 # -> {"signedIn":true,"at":"...","expiresAt":"..."}
 ```
 
-Repeat the sign-in before `expiresAt`. A redeploy of T3 or of the bridge keeps the grant.
+Repeat the sign-in before `expiresAt`. The current grant keeps working until the new one is approved, and other
+requests to the bridge in the meantime do not disturb the pending sign-in. A redeploy of T3 or of the bridge keeps
+the grant.
 
 ## REST API
 

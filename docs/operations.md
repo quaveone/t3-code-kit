@@ -16,8 +16,12 @@ summarized the code, on Claude Opus 5.5 with medium effort.
   after the threads finish (part of it is file cache).
 - Plan for 8 parallel threads on small repositories and 6 on repositories with heavy installs or builds per 4 GB.
 - For more parallel work, add another T3 server instead of a bigger one.
-- Agents install the toolchains they need (`bun`, `node`, and so on) into `$HOME` on the volume. The first thread pays
-  the install; later threads reuse it.
+- The image has Node.js LTS (with `npm` and `npx`) and Bun, so agents can run the checks of JavaScript and
+  TypeScript repositories. Their versions are pinned in `image/Dockerfile` (`NODE_VERSION`, `BUN_VERSION`) and are
+  changed by hand; the upstream bump workflow follows only T3 Code and Claude Code.
+- `npm install -g` and `bun install -g` write to `$HOME` on the volume, so tools such as `pnpm` survive deploys.
+  Agents install any other toolchain they need (Meteor, Go, Python packages) into `$HOME` too. The first thread
+  pays the install; later threads reuse it.
 
 ## Monitoring
 

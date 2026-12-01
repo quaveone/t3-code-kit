@@ -3,8 +3,9 @@
 Run [T3 Code](https://github.com/pingdotgg/t3code) **unmodified** as a durable, headless coding-agent server, and
 drive it from the T3 apps, from Slack and from a REST API.
 
-- **`image/`**: a container image with a pinned T3 Code stable release, Claude Code, `git` and `gh`. It runs as a
-  non-root user on a persistent `/data` volume and uses a Claude **subscription** only, never API billing.
+- **`image/`**: a container image with a pinned T3 Code stable release, Claude Code, `git`, `gh`, Node.js LTS and
+  Bun. It runs as a non-root user on a persistent `/data` volume and uses a Claude **subscription** only, never API
+  billing.
 - **`bridge/`**: an optional Bun service that turns REST calls and Slack mentions into T3 threads, through T3's own
   MCP endpoint.
 - **`docs/`**: setup, operations and design.
