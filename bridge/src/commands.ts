@@ -58,9 +58,15 @@ export function parseMention(text: string): { project?: string; message: string 
 	return { message: withoutMentions };
 }
 
+/**
+ * The footer some Slack apps add to a message a person sends through them ("*Sent using* <@app>"). `parseMention`
+ * has already removed the app mention, so only the words are left at the end of the text.
+ */
+const APP_FOOTER = /\s*[*_]*sent using[*_]*\s*$/i;
+
 /** Returns the command a message holds, or undefined when it is a prompt for T3. */
 export function parseCommand(text: string): Command | undefined {
-	const body = stripTrailing(parseMention(text).message);
+	const body = stripTrailing(parseMention(text).message.replace(APP_FOOTER, ""));
 	if (!body) return undefined;
 	const kind = ALIASES[body.toLowerCase().replace(/\s+/g, " ")];
 	if (kind === "watch") return { kind: "watch" };
