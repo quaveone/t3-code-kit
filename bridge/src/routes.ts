@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
+import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { Config } from "./config.ts";
 import type { SlackBridge } from "./slack.ts";
 import { OutboundError, parseOutbound } from "./slack-outbound.ts";
@@ -13,6 +14,8 @@ export type RouterDeps = {
 	tasks: Tasks;
 	slack: SlackBridge | undefined;
 };
+
+const RESTART_LOGIN = "Start a new sign-in with POST /v1/t3/login and open the URL it returns.";
 
 /** Constant-time comparison of a bearer header with one token. */
 function tokenMatches(header: string, token: string | undefined): boolean {
@@ -64,9 +67,19 @@ export function createRouter(deps: RouterDeps): (request: Request) => Promise<Re
 			return slack ? slack.handleInteraction(request) : new Response("Slack is not configured", { status: 404 });
 		}
 		if (path === "/oauth/callback") {
+			// A denied, expired or reused sign-in is the visitor's problem, not the bridge's: answer 4xx, so a stale
+			// tab or a double click does not count as a server error in the 5xx alert.
+			const denied = url.searchParams.get("error");
+			if (denied) return new Response(`T3 did not approve the sign-in (${denied}). ${RESTART_LOGIN}`, { status: 400 });
 			const code = url.searchParams.get("code");
 			if (!code) return new Response("Missing code", { status: 400 });
-			await t3.finishLogin(code);
+			try {
+				await t3.finishLogin(code);
+			} catch (error) {
+				if (!(error instanceof OAuthError)) throw error;
+				console.warn(`sign-in callback refused: ${error.errorCode}: ${error.message}`);
+				return new Response(`This sign-in link expired or was already used. ${RESTART_LOGIN}`, { status: 400 });
+			}
 			return new Response("The bridge is signed in to T3. You can close this tab.");
 		}
 

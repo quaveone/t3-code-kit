@@ -71,6 +71,7 @@ deploying an older tag over the same volume.
 | Thread fails with `Not logged in · Please run /login` | `CLAUDE_CODE_OAUTH_TOKEN` is missing or expired. |
 | `t3_thread_launch` fails with `Pass modelSelection` | The project has no default model. The bridge always passes one; set it in the T3 app for app-created threads. |
 | Bridge returns 503 "not signed in" | The 30-day grant expired, or T3's state was replaced. Sign in again. |
+| `/oauth/callback` says the sign-in link expired or was already used (400) | The approval tab was reloaded, opened twice, or a newer `POST /v1/t3/login` replaced it. Start a new sign-in and open only the newest URL. |
 | Bridge answers 500 right after T3 restarted | Old MCP session; the bridge reconnects once automatically. Retry. |
 | Slack mention gets no answer | Check the bot is in the channel, the user is in `SLACK_ALLOWED_USERS`, and the access log shows `POST /slack/events` returning 200. |
 | A plain Slack reply gets no 👀 | The thread is in `mentions` mode. Mention the bot, or mention it with `watch`. `status` shows the mode. |
