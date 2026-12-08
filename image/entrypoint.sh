@@ -5,8 +5,13 @@ set -euo pipefail
 # Platforms often mount the volume owned by root. Fix ownership as root once, then drop to `t3`.
 if [ "$(id -u)" = "0" ]; then
   mkdir -p /data
-  # Also repairs files a root console session created (use `as-t3 <command>` to avoid that).
-  find /data ! -user 1000 -exec chown -h 1000:1000 {} + 2>/dev/null || true
+  # Before start, fix only the top of the volume (/data, HOME, T3CODE_HOME and their direct entries) so the server
+  # can start. A full walk of /data (agent repositories, node_modules) can take minutes on a cold cache, longer than
+  # the platform liveness probe waits: the container was killed (exit 143) before it logged anything.
+  find /data -xdev -maxdepth 2 ! -user 1000 -exec chown -h 1000:1000 {} + 2>/dev/null || true
+  # The rest, including files a root console session created (use `as-t3 <command>` to avoid that), is repaired in
+  # the background at low priority. The double fork leaves it to tini, which reaps it, not to the server.
+  ( nice -n 19 find /data -xdev ! -user 1000 -exec chown -h 1000:1000 {} + >/dev/null 2>&1 & )
   # T3 names the environment after PRETTY_HOSTNAME in /etc/machine-info, else the hostname (the pod name,
   # which changes on every deploy). T3_ENVIRONMENT_LABEL sets a stable name; /etc resets with each container.
   if [ -n "${T3_ENVIRONMENT_LABEL:-}" ]; then
