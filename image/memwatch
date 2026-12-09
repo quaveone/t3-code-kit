@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# Logs what the container's memory is made of and which processes hold it, and stops the heaviest agent command
+# before the kernel kills the whole container.
+#
+# Why: Kubernetes sets memory.oom.group=1 on the container cgroup, so when one agent command (a build, a test run)
+# passes the memory limit the kernel kills every process: the T3 server and all running threads. T3's own agent
+# isolation needs a systemd user session ("Agent scopes are off: XDG_RUNTIME_DIR is not set"), which a container
+# does not have. The platform metric also cannot tell process memory from kernel caches.
+#
+# It reads the cgroup counters every 2 seconds, and every second once memory is "hot" (20 points under the guard
+# threshold). It prints one line a minute, one every 10 seconds with the largest processes while hot, and every
+# time it stops something.
+#
+# Usage: t3-memwatch <t3-server-pid>   (started by the entrypoint; cgroup v2 only)
+# Settings: T3_MEMWATCH=off, T3_MEMGUARD=off, T3_MEMGUARD_PERCENT (85), T3_MEMWATCH_INTERVAL (60 seconds
+# between lines while calm).
+set -uo pipefail
+
+server_pid="${1:-0}"
+cg="${T3_MEMWATCH_CGROUP:-/sys/fs/cgroup}"
+calm_log_every="${T3_MEMWATCH_INTERVAL:-60}"
+hot_log_every=10
+guard="${T3_MEMGUARD:-on}"
+guard_percent="${T3_MEMGUARD_PERCENT:-85}"
+hot_percent=$((guard_percent - 20))
+
+log() { printf 't3-memwatch: %s\n' "$*"; }
+
+if [ ! -r "$cg/memory.current" ] || [ ! -r "$cg/memory.stat" ]; then
+  log "no cgroup v2 memory controller at $cg; not watching"
+  exit 0
+fi
+
+limit=$(cat "$cg/memory.max" 2>/dev/null || echo max)
+if [ "$limit" = "max" ]; then
+  # No container limit: report against the machine's memory and never kill anything.
+  limit=$(($(awk '/^MemTotal:/ {print $2}' /proc/meminfo) * 1024))
+  guard=off
+  no_limit=" (no container limit, guard off)"
+fi
+mb() { echo $(($1 / 1048576)); }
+
+log "started: limit=$(mb "$limit")MB${no_limit:-} oom.group=$(cat "$cg/memory.oom.group" 2>/dev/null || echo ?)" \
+  "cpus=$(nproc) cpu.max=\"$(cat "$cg/cpu.max" 2>/dev/null || echo ?)\" guard=$guard at ${guard_percent}%" \
+  "server_pid=$server_pid"
+
+# name_of is the program's file name (from /proc/<pid>/exe, which other users' processes hide), else the kernel's
+# process name. Node names its processes "node-MainThread", so the process name alone cannot identify T3.
+declare -A ppid_of rss_of name_of exe_of
+read_processes() {
+  ppid_of=() rss_of=() name_of=() exe_of=()
+  local pid ppid rss comm exe
+  while read -r pid ppid rss comm; do
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    ppid_of[$pid]=$ppid rss_of[$pid]=$rss exe_of[$pid]=$exe
+    if [ -n "$exe" ]; then name_of[$pid]=${exe##*/}; else name_of[$pid]=$comm; fi
+  done < <(ps -eo pid=,ppid=,rss=,comm=)
+}
+
+# Never stopped: PID 1 (and 0, the parent of PID 1 and of console sessions), T3's own processes (the server, its
+# process launcher and resource monitor) and this script with its helpers.
+is_protected() {
+  local pid=$1 parent=${ppid_of[$1]:-}
+  [ "$pid" -le 1 ] || [ "$pid" = "$server_pid" ] || [ "$pid" = "$$" ] || [ "$parent" = "$$" ] && return 0
+  [ "${ppid_of[${parent:-0}]:-}" = "$$" ] && return 0
+  case "${exe_of[$pid]:-}" in /opt/t3/*) return 0 ;; esac
+  return 1
+}
+
+descendants() { # prints the pid and every process below it, never a protected one
+  local root=$1 pid
+  is_protected "$root" && return
+  echo "$root"
+  for pid in "${!ppid_of[@]}"; do
+    [ "${ppid_of[$pid]}" = "$root" ] && descendants "$pid"
+  done
+}
+
+# Command lines can carry credentials; they are only printed near the limit, and with these patterns hidden.
+redact() {
+  sed -E \
+    -e 's/(bearer|basic) +[^ "]+/\1 ***/Ig' \
+    -e 's/(token|secret|password|passwd|api[_-]?key|authorization|auth)([=:] *|[ ]+)[^ "]+/\1\2***/Ig' \
+    -e 's/(gh[pousr]_|github_pat_|sk-|xox[abpr]-)[A-Za-z0-9_-]+/\1***/g' \
+    -e 's#(://[^/:@ ]+):[^@/ ]+@#\1:***@#g'
+}
+
+describe() { # pid -> "pid=… rss=…MB cmd=… cwd=…"
+  local pid=$1 cmd cwd
+  cmd=$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" | cut -c1-220 | redact)
+  cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+  echo "pid=$pid ppid=${ppid_of[$pid]:-?} rss=$((${rss_of[$pid]:-0} / 1024))MB cmd=\"${cmd:-${name_of[$pid]:-?}}\" cwd=${cwd:-?}"
+}
+
+largest() { # prints up to $1 pids, largest first
+  local pid
+  for pid in "${!rss_of[@]}"; do echo "${rss_of[$pid]} $pid"; done | sort -rn | head -n "$1" | cut -d' ' -f2
+}
+
+# The command a process belongs to: its topmost parent below the agent (`claude`) that ran it, or below T3 or PID 1.
+# An agent is its own command, so a build's memory is never counted as the agent's. Sets $command_root.
+find_command_root() {
+  local parent
+  command_root=$1
+  while :; do
+    parent=${ppid_of[$command_root]:-1}
+    is_protected "$parent" && return
+    [ "${name_of[$command_root]:-}" = claude ] && return
+    [ "${name_of[$parent]:-}" = claude ] && return
+    command_root=$parent
+  done
+}
+
+# Stops the command that holds the most memory, with everything it started. The agent that ran it sees the command
+# end with "Killed" and keeps its session. Processes this user cannot signal (a root console session) are skipped.
+stop_heaviest() {
+  local reason=$1 pid root="" largest_pid="" pids
+  local -A total_of=()
+  for pid in "${!rss_of[@]}"; do
+    is_protected "$pid" && continue
+    kill -0 "$pid" 2>/dev/null || continue
+    find_command_root "$pid"
+    total_of[$command_root]=$((${total_of[$command_root]:-0} + ${rss_of[$pid]}))
+  done
+  for pid in "${!total_of[@]}"; do
+    if [ -z "$root" ] || [ "${total_of[$pid]}" -gt "${total_of[$root]}" ]; then root=$pid; fi
+  done
+  [ -n "$root" ] || { log "guard: nothing to stop ($reason)"; return; }
+  local total=${total_of[$root]} server_rss=${rss_of[$server_pid]:-0}
+  if [ "$total" -lt 262144 ] && [ "$server_rss" -gt "$total" ]; then
+    log "guard: not stopping anything ($reason): the T3 server holds $((server_rss / 1024))MB," \
+      "the largest agent command only $((total / 1024))MB"
+    return
+  fi
+  pids=$(descendants "$root")
+  for pid in $pids; do
+    if [ -z "$largest_pid" ] || [ "${rss_of[$pid]:-0}" -gt "${rss_of[$largest_pid]:-0}" ]; then largest_pid=$pid; fi
+  done
+  log "guard: stopping $(echo "$pids" | wc -w) process(es), $((total / 1024))MB, to keep the server alive ($reason):" \
+    "$(describe "$root")"
+  [ "$root" != "$largest_pid" ] && log "guard:   largest process in it: $(describe "$largest_pid")"
+  # Tell the agent why, on the error output of the command and of its largest process (a pipe to the agent's shell
+  # tool, or the log file the command writes). Appending never truncates a log; the timeout covers a full pipe.
+  local note seen="" target
+  note="t3-memwatch: stopped this command: it held $((total / 1024)) MB and the server ($(mb "$limit") MB in total,"
+  note="$note shared with every thread) was about to run out of memory. Run it with fewer parallel workers or a"
+  note="$note lower memory limit, or leave this check to CI."
+  for pid in "$root" "$largest_pid"; do
+    target=$(readlink "/proc/$pid/fd/2" 2>/dev/null) || continue
+    case "$seen" in *"|$target|"*) continue ;; esac
+    seen="$seen|$target|"
+    timeout 1 bash -c 'echo "$1" >>"/proc/$2/fd/2"' _ "$note" "$pid" 2>/dev/null || true
+  done
+  # shellcheck disable=SC2086
+  kill -KILL $pids 2>/dev/null || true
+  sleep 2 # let the kernel give the memory back before measuring again
+}
+
+last_oom_kill=0
+last_log=0
+while :; do
+  current=$(cat "$cg/memory.current")
+  anon=0 file=0 shmem=0 slab=0
+  while read -r key value; do
+    case "$key" in
+      anon) anon=$value ;; file) file=$value ;; shmem) shmem=$value ;; slab_reclaimable) slab=$value ;;
+    esac
+  done <"$cg/memory.stat"
+  # "hard" is what the kernel cannot give back: everything except page cache and reclaimable kernel caches
+  # (directory and inode entries). Only this part can end in an out-of-memory kill.
+  hard=$((current - (file - shmem) - slab))
+  hard_percent=$((hard * 100 / limit))
+  hot=0 tick=2 log_every=$calm_log_every
+  if [ "$hard_percent" -ge "$hot_percent" ]; then hot=1 tick=1 log_every=$hot_log_every; fi
+  stop=0
+  if [ "$guard" != off ] && [ "$hard_percent" -ge "$guard_percent" ]; then stop=1; fi
+
+  now=$(date +%s)
+  if [ "$stop" = 1 ] || [ $((now - last_log)) -ge "$log_every" ]; then
+    last_log=$now
+    psi=$(awk '{sub("avg10=", "", $2); printf "%s%s", sep, $2; sep="/"}' "$cg/memory.pressure" 2>/dev/null || true)
+    oom_kill=$(awk '$1 == "oom_kill" {print $2}' "$cg/memory.events" 2>/dev/null || echo 0)
+    read_processes
+    agents_kb=0 agent_count=0
+    for pid in "${!rss_of[@]}"; do
+      is_protected "$pid" && continue
+      agents_kb=$((agents_kb + ${rss_of[$pid]})) agent_count=$((agent_count + 1))
+    done
+    top=""
+    for pid in $(largest 4); do top="$top${top:+,}${name_of[$pid]}:$((${rss_of[$pid]} / 1024))"; done
+    log "mem=$(mb "$current")/$(mb "$limit")MB hard=$(mb "$hard")MB(${hard_percent}%) anon=$(mb "$anon")" \
+      "file=$(mb "$file") shmem=$(mb "$shmem") kernel_cache=$(mb "$slab") psi=${psi:-?} oom_kill=${oom_kill:-0}" \
+      "server=$((${rss_of[$server_pid]:-0} / 1024)) agents=$((agents_kb / 1024))MB/${agent_count}procs top=$top"
+    if [ "${oom_kill:-0}" -gt "$last_oom_kill" ]; then
+      log "the kernel killed a process in this container for memory (oom_kill=$oom_kill)"
+      last_oom_kill=$oom_kill
+    fi
+    if [ "$hot" = 1 ]; then
+      for pid in $(largest 8); do log "  $(describe "$pid")"; done
+    fi
+    if [ "$stop" = 1 ]; then
+      stop_heaviest "hard memory ${hard_percent}% of the limit, guard at ${guard_percent}%"
+    fi
+  fi
+  sleep "$tick"
+done
