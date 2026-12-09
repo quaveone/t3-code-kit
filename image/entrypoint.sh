@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
 # Prepares the persistent HOME, optional integrations, then runs `t3 serve` in the foreground.
 set -euo pipefail
+: "${TMPDIR:=/data/tmp}"
+export TMPDIR
 
 # Platforms often mount the volume owned by root. Fix ownership as root once, then drop to `t3`.
 if [ "$(id -u)" = "0" ]; then
   mkdir -p /data
+  # Temporary files live on the volume (TMPDIR, see the Dockerfile): the container layer has a small ephemeral-storage
+  # limit, and agents install dependencies and build in their temp dirs (pods were evicted for passing 1 GB).
+  # Start each container with an empty one, as /tmp would be; the old one is deleted in the background.
+  if [ -e "$TMPDIR" ]; then mv "$TMPDIR" "/data/.tmp-old-$(date +%s)-$$"; fi
+  install -d -m 0700 -o 1000 -g 1000 "$TMPDIR"
   # Before start, fix only the top of the volume (/data, HOME, T3CODE_HOME and their direct entries) so the server
   # can start. A full walk of /data (agent repositories, node_modules) can take minutes on a cold cache, longer than
   # the platform liveness probe waits: the container was killed (exit 143) before it logged anything.
   find /data -xdev -maxdepth 2 ! -user 1000 -exec chown -h 1000:1000 {} + 2>/dev/null || true
   # The rest, including files a root console session created (use `as-t3 <command>` to avoid that), is repaired in
   # the background at low priority. The double fork leaves it to tini, which reaps it, not to the server.
-  ( nice -n 19 find /data -xdev ! -user 1000 -exec chown -h 1000:1000 {} + >/dev/null 2>&1 & )
+  ( nice -n 19 sh -c 'rm -rf /data/.tmp-old-*; find /data -xdev ! -user 1000 -exec chown -h 1000:1000 {} +' \
+      >/dev/null 2>&1 & )
   # T3 names the environment after PRETTY_HOSTNAME in /etc/machine-info, else the hostname (the pod name,
   # which changes on every deploy). T3_ENVIRONMENT_LABEL sets a stable name; /etc resets with each container.
   if [ -n "${T3_ENVIRONMENT_LABEL:-}" ]; then
@@ -20,7 +28,7 @@ if [ "$(id -u)" = "0" ]; then
   exec setpriv --reuid=1000 --regid=1000 --init-groups "$0" "$@"
 fi
 
-mkdir -p "$HOME" "$T3CODE_HOME" "$HOME/repos"
+mkdir -p "$HOME" "$T3CODE_HOME" "$HOME/repos" "$TMPDIR"
 if [ -n "${T3_ENVIRONMENT_LABEL:-}" ] && ! grep -qs '^PRETTY_HOSTNAME=' /etc/machine-info; then
   echo "t3-entrypoint: T3_ENVIRONMENT_LABEL needs the container to start as root; ignoring it" >&2
 fi
