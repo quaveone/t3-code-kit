@@ -16,8 +16,16 @@ For a picture of how Slack, the bridge and T3 work together, open the
 | Volume | Persistent, at `/data` (holds `bridge.sqlite`) |
 | Containers | 1 |
 | Size | 0.5 CPU and 512 MB is enough |
+| Updates | Image auto-deploy on, so the bridge follows `:stable` |
 
 The entrypoint gives `/data` to the `bun` user and then drops privileges, so a root-owned volume works.
+
+On Quave ONE, after the environment is deployed with `ghcr.io/quaveone/t3-bridge:stable`, call
+[`update-app-env-image-auto-deploy`] with `{ "appEnvId": "<env>", "enabled": true }`. Quave ONE then checks the tag every
+few minutes and deploys each new `:stable` digest, the same way the T3 server follows `t3-code:stable`. Confirm it
+with [`get-app-env`]: `image` is `ghcr.io/quaveone/t3-bridge:stable` and `imageAutoDeploy.enabled` is `true`. Without
+it the bridge stays on the digest it was installed with and misses bridge fixes. See
+[Releases and automatic updates](releases.md).
 
 ## Configuration
 
