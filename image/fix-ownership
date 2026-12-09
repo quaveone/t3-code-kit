@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Gives every file under /data back to the `t3` user, for files a root console session created.
+# Run it from the console when agents report "Permission denied" under /data. It reads the metadata of every file:
+# on a large volume this takes minutes, and the kernel caches it reads count as container memory until they are
+# reclaimed or the container restarts. `as-t3 <command>` avoids the problem in the first place.
+set -euo pipefail
+if [ "$(id -u)" != "0" ]; then echo "t3-fix-ownership: run it as root (the console user)" >&2; exit 1; fi
+nice -n 19 find /data -xdev ! -user 1000 -print -exec chown -h 1000:1000 {} + | wc -l | sed 's/$/ file(s) given back to t3/'

@@ -84,7 +84,10 @@ RUN useradd --create-home --home-dir /home/t3 --uid 1000 --shell /bin/bash t3 \
 
 COPY entrypoint.sh /usr/local/bin/t3-entrypoint
 COPY as-t3 /usr/local/bin/as-t3
-RUN chmod 0755 /usr/local/bin/t3-entrypoint /usr/local/bin/as-t3
+COPY memwatch /usr/local/bin/t3-memwatch
+COPY fix-ownership /usr/local/bin/t3-fix-ownership
+RUN chmod 0755 /usr/local/bin/t3-entrypoint /usr/local/bin/as-t3 /usr/local/bin/t3-memwatch \
+      /usr/local/bin/t3-fix-ownership
 
 # `npm install -g` and `bun install -g` write to the volume, so the `t3` user can add tools and they survive deploys.
 # Their bin directories come last in PATH, so a tool installed there never replaces one from the image.

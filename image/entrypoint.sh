@@ -12,14 +12,15 @@ if [ "$(id -u)" = "0" ]; then
   # Start each container with an empty one, as /tmp would be; the old one is deleted in the background.
   if [ -e "$TMPDIR" ]; then mv "$TMPDIR" "/data/.tmp-old-$(date +%s)-$$"; fi
   install -d -m 0700 -o 1000 -g 1000 "$TMPDIR"
-  # Before start, fix only the top of the volume (/data, HOME, T3CODE_HOME and their direct entries) so the server
-  # can start. A full walk of /data (agent repositories, node_modules) can take minutes on a cold cache, longer than
-  # the platform liveness probe waits: the container was killed (exit 143) before it logged anything.
+  # Fix only the top of the volume (/data, HOME, T3CODE_HOME and their direct entries); that is all the server needs
+  # to start, and everything `t3` creates later is its own. Do not walk the whole volume here: reading every file's
+  # metadata (2.4 million files on a busy server) took minutes on a cold cache (the liveness probe killed the
+  # container, exit 143), and the kernel charged 3 GB of directory and inode caches to the container, which the
+  # platform reports as used memory. Files a root console session created are repaired with `t3-fix-ownership`.
   find /data -xdev -maxdepth 2 ! -user 1000 -exec chown -h 1000:1000 {} + 2>/dev/null || true
-  # The rest, including files a root console session created (use `as-t3 <command>` to avoid that), is repaired in
-  # the background at low priority. The double fork leaves it to tini, which reaps it, not to the server.
-  ( nice -n 19 sh -c 'rm -rf /data/.tmp-old-*; find /data -xdev ! -user 1000 -exec chown -h 1000:1000 {} +' \
-      >/dev/null 2>&1 & )
+  # The old temporary directory is deleted in the background at low priority. The double fork leaves it to tini,
+  # which reaps it, not to the server.
+  ( nice -n 19 rm -rf /data/.tmp-old-* >/dev/null 2>&1 & )
   # T3 names the environment after PRETTY_HOSTNAME in /etc/machine-info, else the hostname (the pod name,
   # which changes on every deploy). T3_ENVIRONMENT_LABEL sets a stable name; /etc resets with each container.
   if [ -n "${T3_ENVIRONMENT_LABEL:-}" ]; then
@@ -68,5 +69,9 @@ if [ -n "${MCP_SERVERS_JSON:-}" ]; then
       echo "t3-entrypoint: MCP server '$name' configured"
     done
 fi
+
+# Memory log and guard (see t3-memwatch). `exec` keeps this shell's PID for the T3 server, so $$ is the server's PID.
+# Double-forked so tini adopts it.
+if [ "${T3_MEMWATCH:-on}" != "off" ]; then ( t3-memwatch "$$" & ) fi
 
 exec t3 serve --host 0.0.0.0 --port "${T3_PORT}" --base-dir "$T3CODE_HOME" "$@"
