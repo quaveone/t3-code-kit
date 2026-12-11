@@ -33,7 +33,9 @@ Alert on:
 - process memory (RSS) above 85% for 5 minutes (too many parallel threads). Use an RSS metric, not "memory used":
   see [Memory](#memory) for why the usual metric reads high on this server;
 - CPU above 90% for 10 minutes;
-- disk above 80% (repositories and worktrees);
+- disk above 80% (repositories and worktrees). Turn on disk autoresize too, with the account's largest allowed disk
+  as the maximum (README step 3), so the disk grows before it fills; the alert then catches a failed grow or a disk
+  at the limit;
 - the bridge's T3 grant: `GET /v1/t3/status` `expiresAt` within 3 days.
 
 The health check `GET /` covers restarts.

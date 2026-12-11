@@ -80,6 +80,18 @@ shows `DEPLOYED`, set [`update-app-env-resources`] `{ "appEnvId": "<env>", "disk
 - "can only be expanded while the environment is Running": step 2 is not finished; wait and retry.
 - "maximum disk size": ask Quave ONE support to raise the account's app volume limit, then retry.
 
+Then turn on disk autoresize, so the volume grows on its own as repositories and worktrees pile up, up to the largest
+disk the account allows:
+
+1. Read the account limit with a dry run: [`update-app-env-storage-autoresize`] `{ "appEnvId": "<env>", "enabled":
+   true, "maxDiskMb": 30000, "dryRun": true }`. Note `accountMaxDiskMb` in the response.
+2. Save the policy with that limit as the maximum: [`update-app-env-storage-autoresize`] `{ "appEnvId": "<env>",
+   "enabled": true, "maxDiskMb": <accountMaxDiskMb> }`. Leave the other fields at their defaults.
+
+The disk then grows by itself when it fills up (earlier and in bigger steps while it is under 100 GB), without a
+restart. A disk never shrinks, and each grow adds to the billed disk. With autoresize on, the disk alert in step 6 fires
+only when a grow fails or the disk has reached the account limit.
+
 ### 4. Add the secrets **(person)**
 
 Skip this step if the person typed both tokens in the install form.
@@ -171,8 +183,9 @@ Send the person:
 ### Verify the setup
 
 - [ ] `GET https://<host>/` returns 200 and the API returns 401 without a session.
-- [ ] [`get-app-env`] shows `useVolume: true`, `volumePath: "/data"`, `containers: 1`, `disk: 30000` and
-      `imageAutoDeploy.enabled: true`.
+- [ ] [`get-app-env`] shows `useVolume: true`, `volumePath: "/data"`, `containers: 1`, `disk: 30000` (or more, once
+      autoresize has grown it), `imageAutoDeploy.enabled: true`, and `storageAutoResize.enabled: true` with
+      `maxDiskMb` equal to the account limit.
 - [ ] [`list-app-env-variables`] lists `CLAUDE_CODE_OAUTH_TOKEN` and `GH_TOKEN` (values masked).
 - [ ] The person is paired, and a first thread on a project answers.
 - [ ] Snapshots and the three alerts are configured.
@@ -184,6 +197,7 @@ Send the person:
 | `list-solutions` has no `t3-code` | Use Option B. The catalog entry may not be released to that installation yet. |
 | Pod stays `Pending` with no node | The region could not provision the volume. Delete the app and use another region (step 2). |
 | Disk change refused | See step 3. |
+| Disk alert fires | Check [`get-app-env`] `storageAutoResize`: if `enabled` is false, turn it on (step 3); if `lastAction` says the maximum is reached, ask Quave ONE support to raise the account's app volume limit and set `maxDiskMb` to the new limit, or free space (worktree cleanup, see [operations](docs/operations.md)). |
 | A thread says `Not logged in · Please run /login` | `CLAUDE_CODE_OAUTH_TOKEN` is missing, wrong or expired. The person creates a new one (step 4). |
 | Agents cannot push | `GH_TOKEN` lacks write access to that repository. |
 | The pairing link says it is invalid | It was already used, or the server restarted after you took it. Take the newest `Pairing URL` from the log. |
