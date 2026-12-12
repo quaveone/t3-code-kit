@@ -69,6 +69,8 @@ export type ThreadSummary = {
 const QUICK_WAIT_MS = 1_000;
 /** Pauses after such quick returns start here and double up to this. */
 const QUICK_WAIT_MAX_DELAY_MS = 15_000;
+/** Longest single `t3_thread_wait` T3 accepts (T3 0.1.16 rejects more than 45 s); longer waits loop. */
+const WAIT_SLICE_MAX_MS = 45_000;
 
 /** Task operations shared by the REST API and Slack. A task is a T3 thread. */
 export class Tasks {
@@ -342,7 +344,7 @@ export class Tasks {
 		let timedOut = true;
 		let delayMs = QUICK_WAIT_MS;
 		while (Date.now() < deadline) {
-			const sliceMs = Math.max(1, Math.min(10 * 60 * 1000, deadline - Date.now()));
+			const sliceMs = Math.max(1, Math.min(WAIT_SLICE_MAX_MS, deadline - Date.now()));
 			const startedAt = Date.now();
 			last = await this.t3.call(
 				"t3_thread_wait",

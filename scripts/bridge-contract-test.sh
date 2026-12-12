@@ -60,7 +60,7 @@ task=$(curl -fsS -X POST "$B/v1/tasks" -H "$H" -d '{"project":"contract","messag
 enc=$(jq -rn --arg t "$task" '$t|@uri')
 echo "ok: t3_thread_launch ($task)"
 
-result=$(curl -fsS -m 300 -X POST "$B/v1/tasks/$enc/wait" -H "$H")
+result=$(curl -sS -m 300 -X POST "$B/v1/tasks/$enc/wait" -H "$H")  # no -f: an error body reaches fail(), with the bridge log
 status=$(echo "$result" | jq -r .status)
 case "$status" in completed|failed) ;; *) fail "unexpected wait status: $status" ;; esac
 echo "ok: t3_thread_wait ($status)"

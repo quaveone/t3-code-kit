@@ -85,6 +85,14 @@ describe("Tasks", () => {
 		expect(result).toEqual({ status: "completed", reply: "full a", link: "https://t3/x", itemId: "a", runId: "r1", timedOut: false });
 	});
 
+	test("waitForResult asks T3 to wait at most 45 s per call", async () => {
+		const { tasks, calls } = tasksWith((name) =>
+			name === "t3_thread_wait" ? { runId: "r1", status: "completed", timedOut: false } : { items: [], hasMore: false, nextPosition: null },
+		);
+		await tasks.waitForResult("t", { runId: "r1", timeoutMs: 2 * 60 * 60_000 });
+		expect(calls[0]).toMatchObject({ name: "t3_thread_wait", args: { timeoutMs: 45_000 } });
+	});
+
 	test("waitForResult pauses, doubling up to 15 s, when T3 keeps answering still running at once", async () => {
 		const calls: string[] = [];
 		let waits = 0;
