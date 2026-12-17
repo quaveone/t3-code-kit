@@ -37,6 +37,10 @@ logs_have() { docker logs "$1" 2>&1 | grep -c -- "$2" >/dev/null; } # not `grep 
 logs_have "$name" 't3-memwatch: started' \
   && echo "ok: the memory watcher runs" \
   || { echo "expected t3-memwatch to start"; exit 1; }
+# Storage cleanup defaults come from the image's managed policy, which the running server must have loaded.
+docker exec "$name" as-t3 t3 policy show 2>&1 | grep -q 'running server .* loaded this policy' \
+  && echo "ok: the server loaded the storage cleanup policy" \
+  || { echo "expected the running server to load /etc/t3code/policy.json"; exit 1; }
 docker exec "$name" sh -c 'mkdir -p /data/home/a/b && touch /data/home/a/b/root-file'
 docker exec "$name" t3-fix-ownership >/dev/null
 [ "$(docker exec "$name" stat -c %U /data/home/a/b/root-file)" = "t3" ] \

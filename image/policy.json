@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "organization": "T3 Code Kit",
+  "settings": {
+    "storageCleanup.worktreeKeepWhen": { "value": "uncommitted-changes", "locked": false },
+    "storageCleanup.worktreeSettledAfterDays": { "value": 2, "locked": false },
+    "storageCleanup.worktreeAfterDays": { "value": 14, "locked": false },
+    "storageCleanup.worktreeOnMerge": { "value": true, "locked": false },
+    "storageCleanup.worktreeOnDelete": { "value": true, "locked": false },
+    "storageCleanup.worktreeUnchanged": { "value": true, "locked": false },
+    "storageCleanup.browserArtifactsAfterDays": { "value": 14, "locked": false },
+    "storageCleanup.logsAfterDays": { "value": 30, "locked": false }
+  }
+}
