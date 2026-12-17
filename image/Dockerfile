@@ -89,6 +89,13 @@ COPY fix-ownership /usr/local/bin/t3-fix-ownership
 RUN chmod 0755 /usr/local/bin/t3-entrypoint /usr/local/bin/as-t3 /usr/local/bin/t3-memwatch \
       /usr/local/bin/t3-fix-ownership
 
+# T3's managed policy, used only for defaults (none locked): storage cleanup on, so worktrees, browser captures and
+# logs do not pile up on the volume. T3 leaves cleanup off by default; a server that runs scheduled tasks or bridge
+# threads creates worktrees every day and the disk only grows. People can still change every value in Settings.
+# T3 refuses to start with an invalid policy, so the build checks it against the pinned T3 version.
+COPY policy.json /etc/t3code/policy.json
+RUN chmod 0644 /etc/t3code/policy.json && t3 policy check /etc/t3code/policy.json
+
 # `npm install -g` and `bun install -g` write to the volume, so the `t3` user can add tools and they survive deploys.
 # Their bin directories come last in PATH, so a tool installed there never replaces one from the image.
 ENV HOME=/data/home \

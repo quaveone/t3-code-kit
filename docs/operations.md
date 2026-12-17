@@ -86,6 +86,38 @@ starts it again. On 2026-12-09 one Jest run restarted the server three times in 
 A command that takes memory faster than the guard reads it (about 15% of the limit within two seconds) still ends in
 a container restart. Give the server more memory, or run fewer heavy jobs in parallel.
 
+## Disk
+
+Worktrees take almost all of the volume. Each thread T3 starts in a worktree gets its own checkout, with its own
+`node_modules` and build output, and T3 leaves storage cleanup **off** by default: it never deletes a worktree, a
+browser capture or a rotated log unless someone turns cleanup on. A server that runs scheduled tasks or bridge threads
+creates worktrees every day, so its disk only grows. One team server created about 27 worktrees a day (about 75 MB
+each); its worktrees reached 50 GB and the disk autoresize took it from 30 GB to 100 GB in two weeks.
+
+The image therefore ships a T3 [managed policy](https://github.com/pingdotgg/t3code/blob/main/docs/user/managed-policy.md)
+at `/etc/t3code/policy.json` (source: `image/policy.json`) that turns cleanup on. It only sets defaults and locks
+nothing, so anyone can change a value in **Settings → Worktrees → Cleanup** in the T3 app, or per project. A value
+saved in Settings wins over the policy.
+
+| Rule | Default from the image |
+| --- | --- |
+| Remove a worktree this many days after its thread settles | 2 |
+| Remove a worktree inactive for | 14 days |
+| Remove a worktree when its pull request is merged | on |
+| Remove a worktree when its last thread is deleted | on |
+| Remove a settled or archived thread's worktree that has no commits beyond the default branch | on |
+| Keep a worktree with | uncommitted changes (T3's default) |
+| Delete browser captures after | 14 days |
+| Delete rotated logs after | 30 days |
+
+What cleanup never removes: a worktree with a running session, a shared worktree, or one with uncommitted changes or
+untracked files. Removing a worktree keeps its branch and its thread; T3 checks the worktree out again when the thread
+continues. Cleanup runs when the server starts, when the settings change, and every hour. **Settings → Worktrees →
+Cleanup → Delete now** runs it at once and lists what it removed and kept.
+
+Check what the server loaded with `as-t3 t3 policy show` in the console. A disk never shrinks: after cleanup frees
+space, the volume stays at the size autoresize reached, and autoresize stops growing it.
+
 ## Backups and restore
 
 - Back up the T3 volume with your platform's volume snapshots (hourly is a good default). A crash-consistent
@@ -123,7 +155,7 @@ deploying an older tag over the same volume.
 | Container restarts with exit code 137 (`OOMKilled`) | A command passed the memory limit faster than the guard could stop it, or the guard is off. Search the logs for `t3-memwatch` just before the restart: the lines list the largest processes. See [Memory](#memory). |
 | An agent's command ends with `Killed` | `t3-memwatch` stopped it to keep the server alive (`t3-memwatch: guard: stopping` in the logs). The job needs more memory than the server has free: run it with fewer workers, or give the server more memory. |
 | Memory reads high while nothing runs | Kernel caches from a scan of the volume (`kernel_cache` in the `t3-memwatch` line). The kernel frees them when memory is needed; `hard` is the number to watch. |
-| The volume fills up with worktrees | T3 does not delete worktrees by default. Turn on **Settings → Worktrees → Cleanup** in the T3 app; recurring scheduled tasks create one worktree per run. |
+| The volume fills up with worktrees | T3 does not delete worktrees by default; the image turns cleanup on with a policy (see [Disk](#disk)). Check `as-t3 t3 policy show`, and that **Settings → Worktrees → Cleanup** was not turned off. **Delete now** frees space at once. |
 | Thread fails with `Not logged in · Please run /login` | `CLAUDE_CODE_OAUTH_TOKEN` is missing or expired. |
 | `t3_thread_launch` fails with `Pass modelSelection` | The project has no default model. The bridge always passes one; set it in the T3 app for app-created threads. |
 | Bridge returns 503 "not signed in" | The 30-day grant expired, or T3's state was replaced. Sign in again. |

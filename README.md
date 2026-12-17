@@ -89,7 +89,8 @@ disk the account allows:
    "enabled": true, "maxDiskMb": <accountMaxDiskMb> }`. Leave the other fields at their defaults.
 
 The disk then grows by itself when it fills up (earlier and in bigger steps while it is under 100 GB), without a
-restart. A disk never shrinks, and each grow adds to the billed disk. With autoresize on, the disk alert in step 6 fires
+restart. A disk never shrinks, and each grow adds to the billed disk. The image turns on T3's worktree and log
+cleanup so the disk does not grow without end (see [Disk](docs/operations.md#disk)). With autoresize on, the disk alert in step 6 fires
 only when a grow fails or the disk has reached the account limit.
 
 ### 4. Add the secrets **(person)**
