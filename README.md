@@ -262,7 +262,8 @@ Mention the bot with one of these as the whole message. The bridge handles them 
 | Feature | What happens |
 | --- | --- |
 | Posts from agents | `POST /v1/slack/posts` lets an agent report to an allowed channel. Replies to the report go back to the thread that wrote it. |
-| Agent token | `BRIDGE_AGENT_TOKEN` can post and read the alert ledger, and nothing else. |
+| Channel history for agents | `GET /v1/slack/history` lets an agent read the messages of a channel in `SLACK_READ_CHANNELS`, one page at a time. |
+| Agent token | `BRIDGE_AGENT_TOKEN` can post, read the alert ledger and read the allowed channels, and nothing else. |
 | Alert channels | In `SLACK_WATCH_CHANNELS`, every alert starts a thread, with no mention. |
 | Alert ledger | A repeated alert gets 🔁 and no second thread. `GET /v1/slack/alerts` lists what is already being handled. |
 

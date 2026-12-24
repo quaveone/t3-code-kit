@@ -127,6 +127,31 @@ export class SlackApi {
 		);
 	}
 
+	/**
+	 * `conversations.history`: one page of a channel's messages, newest first, between `oldest` and `latest` (both
+	 * exclusive). Needs the channel's history scope (`channels:history`, `groups:history`) and the bot in the channel.
+	 */
+	conversationsHistory(input: {
+		channel: string;
+		cursor?: string;
+		oldest?: string;
+		latest?: string;
+		limit: number;
+	}): Promise<SlackResult & { messages?: unknown[]; has_more?: boolean; response_metadata?: { next_cursor?: string } }> {
+		return this.call(
+			"conversations.history",
+			{
+				channel: input.channel,
+				limit: input.limit,
+				...(input.cursor ? { cursor: input.cursor } : {}),
+				...(input.oldest ? { oldest: input.oldest } : {}),
+				...(input.latest ? { latest: input.latest } : {}),
+			},
+			[],
+			"form",
+		);
+	}
+
 	/** `users.info`. Needs `users:read`. */
 	usersInfo(user: string): Promise<SlackResult & { user?: SlackUser }> {
 		return this.call("users.info", { user }, [], "form");
@@ -191,7 +216,8 @@ export class SlackApi {
 	): Promise<SlackResult & T> {
 		let result: SlackResult & T;
 		try {
-			// Read methods (conversations.replies, users.info, chat.getPermalink) do not accept JSON bodies.
+			// Read methods (conversations.replies, conversations.history, users.info, chat.getPermalink) do not accept JSON
+			// bodies.
 			const form = new URLSearchParams();
 			if (encoding === "form") for (const [key, value] of Object.entries(body)) form.set(key, String(value));
 			const response = await fetch(`${this.apiUrl}/${method}`, {

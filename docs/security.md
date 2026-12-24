@@ -30,7 +30,7 @@ Threads started from Slack run unattended with the bridge's approved mode, so th
 | A user in `SLACK_ALLOWED_USERS` | Start and continue threads, run commands, answer the agent's questions, mute a thread. |
 | Any other Slack user | Nothing. A mention gets a refusal; a button click gets a private refusal. |
 | A bot or webhook in `SLACK_ALLOWED_BOTS` | Start a thread by mentioning the bot, or by posting in a watch channel. No commands. |
-| A holder of `BRIDGE_AGENT_TOKEN` | Post as the bot in `SLACK_POST_CHANNELS` and read the alert ledger. Nothing else. |
+| A holder of `BRIDGE_AGENT_TOKEN` | Post as the bot in `SLACK_POST_CHANNELS`, read the alert ledger and read the top-level messages of `SLACK_READ_CHANNELS`. Nothing else. |
 | A holder of `BRIDGE_TOKEN` | Everything on the REST API, including starting tasks and resetting the T3 sign-in. |
 
 - Every Slack request is checked against the signing secret and refused when older than 5 minutes.
@@ -42,6 +42,9 @@ Threads started from Slack run unattended with the bridge's approved mode, so th
 - An agent post cannot take over a Slack thread that is linked to another T3 thread.
 - Keep `SLACK_POST_CHANNELS` and `SLACK_WATCH_CHANNELS` short. A watch channel turns every allowed post there into
   agent work.
+- Keep `SLACK_READ_CHANNELS` to channels whose whole content agents may see: `GET /v1/slack/history` returns every
+  top-level message there, from anyone, to any holder of a bridge token. It never returns direct messages, thread
+  replies or files, and the bridge never logs what it read.
 - The Slack bot token is sent only to Slack hosts.
 
 ## Secrets handling

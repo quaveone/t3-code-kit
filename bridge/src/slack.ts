@@ -6,6 +6,7 @@ import { isPermissionError, SlackApi } from "./slack-api.ts";
 import { attachmentsText, decodeSlackText, type SlackAttachment, type SlackFile } from "./slack-content.ts";
 import { HOME_THREADS, homeView, messageLink, notAllowedHomeView } from "./slack-home.ts";
 import { type InboundRequest, SlackInbound } from "./slack-inbound.ts";
+import { type HistoryPage, type HistoryQuery, historyMessages } from "./slack-history.ts";
 import { OutboundError, type OutboundPost, outboundParts } from "./slack-outbound.ts";
 import { type BlockActionsPayload, SlackQuestions } from "./slack-questions.ts";
 import type { AlertRow, Store, ThreadMode, WaitMessage } from "./store.ts";
@@ -593,6 +594,21 @@ export class SlackBridge {
 			messageLink((await this.auth()).url, post.channel, result.ts) ??
 			null;
 		return { channel: post.channel, ts: result.ts, permalink };
+	}
+
+	/**
+	 * Reads one page of a channel's top-level messages for `GET /v1/slack/history` (already validated against
+	 * SLACK_READ_CHANNELS), newest first. Nothing is stored and no message text is logged. Slack's refusal (the bot is
+	 * not in the channel, a missing scope) is reported with Slack's error code; a cursor Slack does not know is the
+	 * caller's mistake.
+	 */
+	async readHistory(query: HistoryQuery): Promise<HistoryPage> {
+		const result = await this.api.conversationsHistory(query);
+		if (!result.ok) {
+			throw new OutboundError(result.error === "invalid_cursor" ? 400 : 502, `Slack refused the read: ${result.error ?? "unknown error"}.`);
+		}
+		const nextCursor = (result.has_more && result.response_metadata?.next_cursor) || null;
+		return { channel: query.channel, messages: historyMessages(result.messages ?? []), hasMore: nextCursor !== null, nextCursor };
 	}
 
 	/**

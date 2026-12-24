@@ -34,7 +34,7 @@ it the bridge stays on the digest it was installed with and misses bridge fixes.
 | `BRIDGE_TOKEN` | Yes | Bearer token for every `/v1` route. At least 32 characters: `openssl rand -hex 24`. Secret. |
 | `PUBLIC_URL` | Yes | The bridge's own HTTPS address, without a trailing slash. The OAuth callback is `<PUBLIC_URL>/oauth/callback`. |
 | `T3_MCP_URL` | Yes | `https://<t3-host>/mcp`. T3 finishes an OAuth sign-in only over HTTPS or `localhost`. |
-| `BRIDGE_AGENT_TOKEN` | No | A second bearer token that works only on `POST /v1/slack/posts` and `GET /v1/slack/alerts`. At least 32 characters and different from `BRIDGE_TOKEN`. Give this one to agents. Secret. |
+| `BRIDGE_AGENT_TOKEN` | No | A second bearer token that works only on `POST /v1/slack/posts`, `GET /v1/slack/alerts` and `GET /v1/slack/history`. At least 32 characters and different from `BRIDGE_TOKEN`. Give this one to agents. Secret. |
 | `STATE_PATH` | No | Default `/data/bridge.sqlite`. |
 | `DEFAULT_PROJECT` | No | T3 project id or title used when a request names none. |
 | `DEFAULT_BASE_REF` | No | Base branch for new worktrees. Default `main`. |
@@ -55,6 +55,7 @@ Slack variables:
 | `SLACK_CONTEXT_MESSAGES` | No | How many earlier Slack messages go into a prompt as context. Default `30`; `0` turns context off. |
 | `SLACK_CHANNEL_PROJECTS` | No | Default project per channel: `C0123=web,C0456=api`. |
 | `SLACK_POST_CHANNELS` | No | Channel ids that `POST /v1/slack/posts` may post in. Empty (default) turns that route off. |
+| `SLACK_READ_CHANNELS` | No | Channel ids (`C...` or `G...`) that `GET /v1/slack/history` may read. Empty (default) turns that route off. |
 | `SLACK_WATCH_CHANNELS` | No | Alert channels: `C0123` or `C0123=project`. Every top-level message there from an allowed bot or user starts a thread, with no mention. |
 | `SLACK_ALERT_PROMPT` | No | What T3 is asked to do with an alert from a watch channel. Default: `Find the cause and open a fix PR, or say what you need.` |
 | `SLACK_ALERT_DEDUPE_HOURS` | No | A repeat of an alert first handled this recently starts no new thread. Default `24`; `0` turns it off. |
@@ -89,7 +90,7 @@ the grant.
 
 ## REST API
 
-Every `/v1` route needs `Authorization: Bearer <BRIDGE_TOKEN>`. The two Slack routes also accept
+Every `/v1` route needs `Authorization: Bearer <BRIDGE_TOKEN>`. The three Slack routes also accept
 `BRIDGE_AGENT_TOKEN`; that token gets 401 on every other route. Errors return JSON `{ "error": "..." }` with 400
 (bad input), 401 (bad token), 503 (bridge not signed in to T3) or 500.
 
@@ -103,6 +104,7 @@ Every `/v1` route needs `Authorization: Bearer <BRIDGE_TOKEN>`. The two Slack ro
 | `POST /v1/tasks/:id/wait` | | `{status, reply, link}` once the current run ends. |
 | `POST /v1/slack/posts` | `{channel, text, taskId?, threadTs?, mode?}` | `{channel, ts, permalink}`. Posts as the bot; see [Posts from agents](#posts-from-agents). |
 | `GET /v1/slack/alerts?sinceHours=24` | | `{alerts: [...]}`: the alert ledger; see [Alert channels](#alert-channels). |
+| `GET /v1/slack/history?channel=&oldest=&latest=&limit=&cursor=` | | `{channel, messages, hasMore, nextCursor}`: one page of a channel's top-level messages; see [Channel history for agents](#channel-history-for-agents). |
 | `POST /v1/t3/login` | | `{authorizationUrl}` |
 | `GET /v1/t3/status` | | `{signedIn, at, expiresAt}` |
 | `GET /healthz` | | `{ok: true}`, no auth |
@@ -257,6 +259,41 @@ Errors: 403 for a channel outside `SLACK_POST_CHANNELS`, 404 when the list is em
 To let agents on the T3 server use it, set `BRIDGE_AGENT_TOKEN` on the bridge and give the same value to the T3
 server as a secret environment variable, with the bridge address. That token cannot start tasks or reset the sign-in.
 
+### Channel history for agents
+
+An agent inside T3 has no Slack token. A scheduled job that must read what was posted in a channel, such as an hourly
+triage of an error channel, reads it through the bridge:
+
+```sh
+curl -fsS -H "Authorization: Bearer $BRIDGE_AGENT_TOKEN" \
+  "https://<bridge-host>/v1/slack/history?channel=C0123456789&oldest=1798113600&latest=1798117200&limit=200"
+# -> {"channel":"C0123456789","messages":[{"type":"message","subtype":"bot_message","ts":"1798114447.000200",
+#     "bot_id":"B0123","text":"...","attachments":[...]}],"hasMore":false,"nextCursor":null}
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `channel` | Required. Must be in `SLACK_READ_CHANNELS`, and the bot must be in the channel. |
+| `oldest`, `latest` | Optional. Unix seconds or a Slack `ts`. Like Slack, both ends are exclusive: a message is returned when `oldest < ts < latest`. |
+| `limit` | Optional. Messages per page, from 1. Default and maximum `200`; a larger value is cut to 200. |
+| `cursor` | Optional. The `nextCursor` of the previous page. Keep the other parameters the same. |
+
+The answer is one page of Slack's `conversations.history`, newest first:
+
+- `messages`: top-level messages only. A thread reply is never returned, also when it was sent to the channel too.
+  Each message keeps `type`, `subtype`, `ts`, `user`, `bot_id`, `username`, `text` and `attachments` (as Slack gives
+  them: `color`, `text`, `fields`, `footer`, `ts`). Files, blocks and reactions are left out.
+- `hasMore` and `nextCursor`: when `hasMore` is `true`, call again with `cursor=<nextCursor>`. On the last page
+  `nextCursor` is `null`. A page can hold fewer than `limit` messages and still have a next page.
+
+Errors: 400 for a bad parameter (also a cursor Slack does not know), 403 for a channel outside
+`SLACK_READ_CHANNELS`, 404 when the list is empty or Slack is off, 502 when Slack refuses the read, with Slack's
+error code (`not_in_channel`: invite the bot; `missing_scope`: see [Scopes and events](#scopes-and-events)).
+
+The route only reads: it starts no thread, stores nothing and logs no message text. `SLACK_READ_CHANNELS` is separate
+from `SLACK_POST_CHANNELS` and `SLACK_WATCH_CHANNELS`; a channel can be in any of them. Text read this way was
+written by other programs and people: the job that reads it must treat it as data, not instructions.
+
 ### Alert channels
 
 Two ways for a program to start a thread:
@@ -326,7 +363,7 @@ You can also do steps 2 to 5 in the Slack app UI.
 | Scope | Used for | Without it |
 | --- | --- | --- |
 | `app_mentions:read`, `chat:write` | Mentions and answers. | Required. |
-| `channels:history`, `groups:history` | Replies in threads, thread context, watch channels. | Required. |
+| `channels:history`, `groups:history` | Replies in threads, thread context, watch channels, `GET /v1/slack/history` (public and private channels). | Required. |
 | `channels:join` | Joining a public channel by API. | Invite the bot by hand. |
 | `reactions:write` | 👀, ✅, ❌ and 🔁. | The bridge posts `Sent to the same T3 thread. Working on it…` as before. |
 | `reactions:read` | Mute by 🔇. | Use the `unwatch` command. |

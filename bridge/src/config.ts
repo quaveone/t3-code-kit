@@ -21,6 +21,11 @@ export type SlackConfig = {
 	 */
 	postChannels?: Set<string>;
 	/**
+	 * SLACK_READ_CHANNELS: channels `GET /v1/slack/history` may read. Empty (the default) disables the route.
+	 * Optional for the same reason as `postChannels`.
+	 */
+	readChannels?: Set<string>;
+	/**
 	 * SLACK_WATCH_CHANNELS: alert channels where every top-level message from an allowed bot or user starts a T3
 	 * thread without a mention, with the channel's project when one is given (`C123=project`).
 	 */
@@ -39,8 +44,9 @@ export type Config = {
 	t3McpUrl: string;
 	bridgeToken: string;
 	/**
-	 * BRIDGE_AGENT_TOKEN: a second bearer token accepted only by `POST /v1/slack/posts` and `GET /v1/slack/alerts`,
-	 * so an agent inside T3 can report to Slack without the token that starts tasks or resets the sign-in.
+	 * BRIDGE_AGENT_TOKEN: a second bearer token accepted only by `POST /v1/slack/posts`, `GET /v1/slack/alerts` and
+	 * `GET /v1/slack/history`, so an agent inside T3 can report to Slack and read the allowed channels without the
+	 * token that starts tasks or resets the sign-in.
 	 */
 	agentToken: string | undefined;
 	statePath: string;
@@ -75,7 +81,8 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 		throw new Error("SLACK_CONTEXT_MESSAGES must be a whole number from 0 to 1000");
 	}
 	const channelProjects = parseChannelProjects(env.SLACK_CHANNEL_PROJECTS ?? "");
-	const postChannels = parsePostChannels(env.SLACK_POST_CHANNELS ?? "");
+	const postChannels = parseChannelIds(env.SLACK_POST_CHANNELS ?? "", "SLACK_POST_CHANNELS", "CGD");
+	const readChannels = parseChannelIds(env.SLACK_READ_CHANNELS ?? "", "SLACK_READ_CHANNELS", "CG");
 	const watchChannels = parseWatchChannels(env.SLACK_WATCH_CHANNELS ?? "");
 	const alertPrompt = env.SLACK_ALERT_PROMPT?.trim() || DEFAULT_ALERT_PROMPT;
 	if (alertPrompt.length > 4000) throw new Error("SLACK_ALERT_PROMPT must be at most 4000 characters");
@@ -122,6 +129,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
 						contextMessages,
 						channelProjects,
 						postChannels,
+						readChannels,
 						watchChannels,
 						alertPrompt,
 						alertDedupeHours,
@@ -143,11 +151,14 @@ function parseChannelProjects(value: string): Map<string, string> {
 	return map;
 }
 
-/** Parses `C123,G456` (commas or whitespace between ids). */
-function parsePostChannels(value: string): Set<string> {
+/**
+ * Parses `C123,G456` (commas or whitespace between ids) for the variable `key`. `kinds` are the first letters an id
+ * may have: C and G are channels, D is a direct message.
+ */
+function parseChannelIds(value: string, key: string, kinds: string): Set<string> {
 	const channels = new Set<string>();
 	for (const entry of value.split(/[\s,]+/).filter(Boolean)) {
-		if (!/^[CGD][A-Z0-9]+$/.test(entry)) throw new Error(`SLACK_POST_CHANNELS entries must be channel ids like C0123456789, got "${entry}"`);
+		if (!new RegExp(`^[${kinds}][A-Z0-9]+$`).test(entry)) throw new Error(`${key} entries must be channel ids like C0123456789, got "${entry}"`);
 		channels.add(entry);
 	}
 	return channels;

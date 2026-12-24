@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { Config } from "./config.ts";
 import type { SlackBridge } from "./slack.ts";
+import { parseHistoryQuery } from "./slack-history.ts";
 import { OutboundError, parseOutbound } from "./slack-outbound.ts";
 import type { Store } from "./store.ts";
 import { type T3Client, T3NotSignedInError } from "./t3-client.ts";
@@ -36,9 +37,10 @@ export function authorize(request: Request, config: Pick<Config, "bridgeToken" |
 	return full ? "full" : agent ? "agent" : undefined;
 }
 
-/** The only routes BRIDGE_AGENT_TOKEN opens: posting to Slack and reading the alert ledger. */
+/** The only routes BRIDGE_AGENT_TOKEN opens: posting to Slack, reading the alert ledger and reading channel history. */
 function isAgentRoute(method: string, path: string): boolean {
-	return (method === "POST" && path === "/v1/slack/posts") || (method === "GET" && path === "/v1/slack/alerts");
+	if (method === "POST") return path === "/v1/slack/posts";
+	return method === "GET" && (path === "/v1/slack/alerts" || path === "/v1/slack/history");
 }
 
 async function json<T>(request: Request): Promise<T> {
@@ -113,6 +115,10 @@ export function createRouter(deps: RouterDeps): (request: Request) => Promise<Re
 				taskId: alert.taskId ?? null,
 			}));
 			return Response.json({ alerts });
+		}
+		if (path === "/v1/slack/history" && request.method === "GET") {
+			if (!slack) return Response.json({ error: "Slack is not configured." }, { status: 404 });
+			return Response.json(await slack.readHistory(parseHistoryQuery(url.searchParams, config.slack?.readChannels ?? new Set())));
 		}
 		if (path === "/v1/t3/login" && request.method === "POST") {
 			return Response.json({ authorizationUrl: await t3.startLogin() });
