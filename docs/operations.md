@@ -167,6 +167,8 @@ deploying an older tag over the same volume.
 | A file is listed as "not attached" | The app lacks `files:read`, or the file is over 10 MB. |
 | An alert gets 🔁 and no thread | The alert ledger saw the same alert within `SLACK_ALERT_DEDUPE_HOURS`. `GET /v1/slack/alerts` shows the thread handling it. |
 | `POST /v1/slack/posts` returns 403 or 404 | The channel is not in `SLACK_POST_CHANNELS`, or the list is empty. |
+| `GET /v1/slack/history` returns 403 or 404 | The channel is not in `SLACK_READ_CHANNELS`, or the list is empty. |
+| `GET /v1/slack/history` returns 502 | Slack refused the read; the error names why. `not_in_channel`: invite the bot to the channel. `missing_scope`: the app lacks `channels:history` or `groups:history`. |
 | Slack verification of the request URL fails | The bridge lacks `SLACK_SIGNING_SECRET`. Set the Slack variables first, then add event subscriptions. |
 | Pod stays `Pending` with no node | The volume could not be provisioned in that region. Try another region and report it to your platform. |
 | A restored environment does not start | A source-built environment waits for a code upload, and its first deploy can fail while the volume restores. Redeploy once. |

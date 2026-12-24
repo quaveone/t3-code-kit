@@ -19,6 +19,8 @@ export function fakeSlack() {
 	const posts: FakePost[] = [];
 	/** Methods that fail with the given error (for example `{"reactions.add": "missing_scope"}`). */
 	const failures = new Map<string, string>();
+	/** What `conversations.history` returns per channel, newest first as Slack gives it. */
+	const history = new Map<string, Record<string, unknown>[]>();
 	let nextTs = 0;
 	const server = Bun.serve({
 		port: 0,
@@ -52,6 +54,23 @@ export function fakeSlack() {
 					return Response.json({ ok: true, user: { id: body.user, profile: { display_name: `name-${body.user}` } } });
 				case "conversations.replies":
 					return Response.json({ ok: true, messages: [], has_more: false });
+				case "conversations.history": {
+					// Like Slack: `oldest` and `latest` are exclusive, a page has `limit` messages, the cursor is opaque.
+					const inWindow = (history.get(body.channel as string) ?? []).filter(
+						(message) =>
+							(!body.oldest || Number(message.ts) > Number(body.oldest)) && (!body.latest || Number(message.ts) < Number(body.latest)),
+					);
+					if (body.cursor && !/^page:\d+$/.test(body.cursor as string)) return Response.json({ ok: false, error: "invalid_cursor" });
+					const start = body.cursor ? Number(String(body.cursor).slice(5)) : 0;
+					const end = start + Number(body.limit ?? 100);
+					const more = end < inWindow.length;
+					return Response.json({
+						ok: true,
+						messages: inWindow.slice(start, end),
+						has_more: more,
+						...(more ? { response_metadata: { next_cursor: `page:${end}` } } : {}),
+					});
+				}
 			}
 			return Response.json({ ok: true });
 		},
@@ -61,6 +80,7 @@ export function fakeSlack() {
 		calls,
 		posts,
 		failures,
+		history,
 		url: `http://127.0.0.1:${server.port}`,
 		/** Calls of one Web API method. */
 		called: (method: string) => calls.filter((call) => call.method === method).map((call) => call.body),
@@ -184,6 +204,7 @@ export function makeBridge(slack: FakeSlack, config: Partial<SlackConfig> = {}, 
 		contextMessages: 30,
 		channelProjects: new Map(),
 		postChannels: new Set(),
+		readChannels: new Set(),
 		watchChannels: new Map(),
 		alertPrompt: "Find the cause and open a fix PR, or say what you need.",
 		alertDedupeHours: 24,

@@ -72,6 +72,14 @@ describe("loadConfig", () => {
 		expect([...(loadConfig({ ...slack, SLACK_POST_CHANNELS: "C01, G02" }).slack?.postChannels ?? [])]).toEqual(["C01", "G02"]);
 		expect(() => loadConfig({ ...slack, SLACK_POST_CHANNELS: "#general" })).toThrow("SLACK_POST_CHANNELS");
 	});
+
+	test("reads SLACK_READ_CHANNELS, empty by default, channels only", () => {
+		const slack = { ...base, SLACK_BOT_TOKEN: "xoxb", SLACK_SIGNING_SECRET: "s", SLACK_ALLOWED_USERS: "U1" };
+		expect(loadConfig(slack).slack?.readChannels?.size).toBe(0);
+		expect([...(loadConfig({ ...slack, SLACK_READ_CHANNELS: "C01, G02" }).slack?.readChannels ?? [])]).toEqual(["C01", "G02"]);
+		expect(loadConfig({ ...slack, SLACK_READ_CHANNELS: "C01" }).slack?.postChannels?.size).toBe(0);
+		for (const value of ["#alerts", "D0123"]) expect(() => loadConfig({ ...slack, SLACK_READ_CHANNELS: value })).toThrow("SLACK_READ_CHANNELS");
+	});
 	test("reads SLACK_WATCH_CHANNELS with optional projects", () => {
 		const slack = { ...base, SLACK_BOT_TOKEN: "xoxb", SLACK_SIGNING_SECRET: "s", SLACK_ALLOWED_USERS: "U1" };
 		expect(loadConfig(slack).slack?.watchChannels?.size).toBe(0);

@@ -65,6 +65,7 @@ describe("agent token", () => {
 			["POST", "/v1/tasks/x/messages"],
 			["POST", "/v1/slack/alerts"],
 			["GET", "/v1/slack/posts"],
+			["POST", "/v1/slack/history"],
 		] as const) {
 			const response = await call(method, path, AGENT_TOKEN, method === "POST" ? { message: "x" } : undefined);
 			expect([method, path, response.status]).toEqual([method, path, 401]);

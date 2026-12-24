@@ -395,8 +395,8 @@ Not attached: dump.zip (12 MB, over the 10 MB limit)</span></pre>
 				<text class="t-t3" x="247" y="226" text-anchor="middle">reply reaches the same thread</text>
 			</svg>
 		</div>
-		<figcaption>The agent uses <code>BRIDGE_AGENT_TOKEN</code>, which can post and read the alert ledger and nothing
-		else. It can post only in <code>SLACK_POST_CHANNELS</code>, cannot ping <code>@channel</code> or a group, and
+		<figcaption>The agent uses <code>BRIDGE_AGENT_TOKEN</code>, which can post, read the alert ledger and read the
+		channels in <code>SLACK_READ_CHANNELS</code> (<code>GET /v1/slack/history</code>), and nothing else. It can post only in <code>SLACK_POST_CHANNELS</code>, cannot ping <code>@channel</code> or a group, and
 		cannot take over a Slack thread that belongs to another T3 thread.</figcaption>
 	</figure>
 
@@ -486,6 +486,7 @@ Not attached: dump.zip (12 MB, over the 10 MB limit)</span></pre>
 				<tr><td>Project per channel</td><td><code>SLACK_CHANNEL_PROJECTS=C1=web</code></td><td></td></tr>
 				<tr><td>Question buttons</td><td>Interactivity URL in the Slack app</td><td></td></tr>
 				<tr><td>Agent reports</td><td><code>SLACK_POST_CHANNELS</code>, <code>BRIDGE_AGENT_TOKEN</code></td><td></td></tr>
+				<tr><td>Channel history for agents</td><td><code>SLACK_READ_CHANNELS</code>, <code>BRIDGE_AGENT_TOKEN</code></td><td><code>channels:history</code>, <code>groups:history</code></td></tr>
 				<tr><td>Alert channels</td><td><code>SLACK_WATCH_CHANNELS</code>, <code>SLACK_ALLOWED_BOTS</code></td><td></td></tr>
 				<tr><td>Alert dedupe window</td><td><code>SLACK_ALERT_DEDUPE_HOURS</code> (default 24)</td><td></td></tr>
 			</tbody>
